@@ -14,9 +14,12 @@ enum ChatColour: String, CaseIterable, Identifiable {
         }
     }
     var fill: Color { Color(nsColor: native) }
-    var bubble: Color { Color(nsColor: native.blended(withFraction: 0.18, of: .black) ?? native) }
+    var bubble: Color {
+        let shade = self == .teal ? 0.45 : self == .orange ? 0.4 : 0.24
+        return Color(nsColor: native.blended(withFraction: shade, of: .black) ?? native)
+    }
     func text(in scheme: ColorScheme) -> Color {
-        self == .system ? .primary : Color(nsColor: native.blended(withFraction: scheme == .dark ? 0.3 : 0.4, of: scheme == .dark ? .white : .black) ?? native)
+        self == .system ? .primary : Color(nsColor: native.blended(withFraction: scheme == .dark ? 0.3 : 0.52, of: scheme == .dark ? .white : .black) ?? native)
     }
     static func forPerson(_ key: String) -> ChatColour {
         let colours: [ChatColour] = [.blue, .teal, .purple, .rose, .orange]
