@@ -7,6 +7,8 @@ struct Contact: Codable, Equatable {
     var email: String?
     var phone: String?
     var company: String?
+    var externalKey: String?
+    var id: String?
 }
 
 struct Account: Codable, Equatable {
@@ -61,7 +63,14 @@ struct Message: Codable, Identifiable, Equatable {
     var pinnedAt: String?
     var replyToExternalKey: String?
     var reactions: [Reaction]?
+    var senderContactId: String?
+    var senderHandle: String?
+    var senderExternalKey: String?
+    var senderAvatarUrl: String?
+    var mentionNames: [String: String]?
+    var mentionTargets: [String: String]?
     var outgoing: Bool { direction == "out" }
+    var senderIdentity: String? { senderContactId ?? senderExternalKey ?? senderHandle ?? senderName }
     var date: Date { parseDate(createdAt) }
     var preview: Bool { externalKey?.contains(":preview:") == true }
     var uncertain: Bool { ["unconfirmed", "pending"].contains(deliveryStatus ?? "") }
@@ -224,6 +233,36 @@ struct NativeSendAttempt: Codable, Equatable {
 struct NativeDraftState: Codable {
     var drafts: [String: String]
     var attempts: [String: NativeSendAttempt]
+    var mentions: [String: [NativeMentionChoice]]? = nil
+}
+
+struct NativeMember: Decodable, Identifiable {
+    var id: String; var name: String; var handle: String; var externalKey: String?; var avatarUrl: String?
+    func choice(platform: String) -> NativeMentionChoice? {
+        if platform == "whatsapp", let externalKey, externalKey.hasPrefix("whatsapp:") {
+            let target = String(externalKey.dropFirst(9))
+            guard target.range(of: "^\\d+@(?:c\\.us|s\\.whatsapp\\.net|lid)$", options: .regularExpression) != nil else { return nil }
+            return NativeMentionChoice(target: target, token: "@" + target.components(separatedBy: "@")[0], name: name)
+        }
+        let username = handle.hasPrefix("@") ? String(handle.dropFirst()) : handle
+        let pattern = platform == "telegram" ? "^[A-Za-z][A-Za-z0-9_]{4,31}$" : "^[A-Za-z0-9_]{1,15}$"
+        guard ["telegram", "x"].contains(platform), username.range(of: pattern, options: .regularExpression) != nil else { return nil }
+        return NativeMentionChoice(target: "@" + username, token: "@" + username, name: name)
+    }
+}
+struct NativeMentionChoice: Codable, Equatable { var target: String; var token: String; var name: String }
+struct NativeMentionQuery: Equatable { var range: NSRange; var query: String }
+func nativeMentionQuery(_ text: String, selection: NSRange) -> NativeMentionQuery? {
+    let string = text as NSString
+    guard selection.length == 0, selection.location >= 0, selection.location <= string.length else { return nil }
+    let prefix = string.substring(to: selection.location) as NSString
+    guard let regex = try? NSRegularExpression(pattern: "(?:^|\\s)@([^\\s@]*)$"),
+          let match = regex.firstMatch(in: prefix as String, range: NSRange(location: 0, length: prefix.length)) else { return nil }
+    let queryRange = match.range(at: 1)
+    return NativeMentionQuery(range: NSRange(location: queryRange.location - 1, length: queryRange.length + 1), query: prefix.substring(with: queryRange))
+}
+func activeMentionChoices(_ text: String, choices: [NativeMentionChoice]) -> [NativeMentionChoice] {
+    choices.filter { text.range(of: "(?<![\\w@])" + NSRegularExpression.escapedPattern(for: $0.token) + "(?!\\w)", options: .regularExpression) != nil }
 }
 
 struct NativeCachedChat {
@@ -253,7 +292,8 @@ struct NativeChatCache {
 }
 
 func messagesAreGrouped(_ earlier: Message, _ later: Message) -> Bool {
-    earlier.direction == later.direction && earlier.senderName == later.senderName &&
+    earlier.direction == later.direction &&
+    earlier.senderIdentity == later.senderIdentity &&
     later.date.timeIntervalSince(earlier.date) >= 0 && later.date.timeIntervalSince(earlier.date) < 300 &&
     Calendar.current.isDate(earlier.date, inSameDayAs: later.date)
 }

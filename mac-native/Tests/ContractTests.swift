@@ -2,13 +2,15 @@ import Foundation
 
 final class FixtureProtocol: URLProtocol {
     static var captured: [URLRequest] = []
+    static var replies: [(Int, Data)] = []
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
         Self.captured.append(request)
         let json = "{\"pending\":true,\"message\":{\"id\":\"client_fixture_123\",\"body\":\"Synthetic test\",\"direction\":\"out\",\"createdAt\":\"2026-11-27T14:00:00Z\",\"deliveryStatus\":\"unconfirmed\"}}"
-        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: 202, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Data(json.utf8)); client?.urlProtocolDidFinishLoading(self)
+        let reply = Self.replies.isEmpty ? (202, Data(json.utf8)) : Self.replies.removeFirst()
+        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: reply.0, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: reply.1); client?.urlProtocolDidFinishLoading(self)
     }
     override func stopLoading() {}
 }
@@ -47,6 +49,9 @@ final class FixtureProtocol: URLProtocol {
         let api = LocalAPI(base: try localServiceURL("http://127.0.0.1:3000"))
         check(api.localMediaURL("/media/example.png")?.host == "127.0.0.1", "local media resolves within workspace")
         check(api.localMediaURL("https://other.example/photo.png") == nil, "attachment does not silently fetch external hosts")
+        var refusedAudio = false
+        do { _ = try LocalVoiceAudio(data: Data("not a recording".utf8)) } catch { refusedAudio = true }
+        check(refusedAudio, "invalid voice data reports a recoverable playback failure")
         let requestURL = api.url("api/messages/search", query: [.init(name: "q", value: "a & b # c")])
         check(URLComponents(url: requestURL, resolvingAgainstBaseURL: false)?.queryItems?.first?.value == "a & b # c", "search encodes user text")
         let envelope = Data("{\"pending\":true,\"message\":{\"id\":\"client_test1234\",\"body\":\"hello\",\"direction\":\"out\",\"createdAt\":\"2026-11-27T14:00:00Z\",\"deliveryStatus\":\"unconfirmed\"}}".utf8)
@@ -54,7 +59,7 @@ final class FixtureProtocol: URLProtocol {
         check(decoded.message?.uncertain == true, "ambiguous send is kept for review")
         let config = URLSessionConfiguration.ephemeral; config.protocolClasses = [FixtureProtocol.self]
         let fixture = LocalAPI(base: try localServiceURL("http://127.0.0.1:3999"), configuration: config)
-        let sent = try await fixture.send("fixture-chat", body: "Synthetic test", clientID: "client_fixture_123", attachment: nil, replyID: "reply-1")
+        let sent = try await fixture.send("fixture-chat", body: "Synthetic test", clientID: "client_fixture_123", attachment: nil, replyID: "reply-1", mentions: ["15550101001@c.us"])
         check(sent.uncertain, "HTTP 202 preserves an uncertain send")
         check(FixtureProtocol.captured.count == 1, "uncertain send is never automatically retried")
         check(FixtureProtocol.captured.first?.httpMethod == "POST", "send uses the existing POST route")
@@ -65,8 +70,45 @@ final class FixtureProtocol: URLProtocol {
             var buffer = [UInt8](repeating: 0, count: 1024)
             while stream.hasBytesAvailable { let read = stream.read(&buffer, maxLength: buffer.count); if read <= 0 { break }; requestData.append(buffer, count: read) }
         }
-        let sentBody = try JSONSerialization.jsonObject(with: requestData) as? [String: String]
-        check(sentBody?["clientMessageId"] == "client_fixture_123" && sentBody?["replyToMessageId"] == "reply-1", "send preserves exact request identity and reply target")
+        let sentBody = try JSONSerialization.jsonObject(with: requestData) as? [String: Any]
+        check(sentBody?["clientMessageId"] as? String == "client_fixture_123" && sentBody?["replyToMessageId"] as? String == "reply-1", "send preserves exact request identity and reply target")
+        check(sentBody?["mentions"] as? [String] == ["15550101001@c.us"], "selected WhatsApp mention carries its platform identity")
+        let member = NativeMember(id: "sample", name: "Nina Patel", handle: "@ninapatel", externalKey: "whatsapp:15550101001@lid")
+        let choice = member.choice(platform: "whatsapp")!
+        check(choice.target == "15550101001@lid" && choice.token == "@15550101001", "WhatsApp LID is retained instead of guessed from a display name")
+        check(member.choice(platform: "telegram")?.token == "@ninapatel", "Telegram mentions use a real username")
+        check(member.choice(platform: "discord") == nil, "unsupported platform pings are not fabricated")
+        var unknown = member; unknown.externalKey = "telegram:123"
+        check(unknown.choice(platform: "whatsapp") == nil, "WhatsApp mention requires verified WhatsApp identity")
+        unknown.handle = "12345678"
+        check(unknown.choice(platform: "telegram") == nil, "Telegram numeric user IDs are not treated as usernames")
+        let draft = "📷 Hello @ni tomorrow"
+        let query = nativeMentionQuery(draft, selection: NSRange(location: 12, length: 0))
+        check(query?.query == "ni" && (draft as NSString).substring(with: query!.range) == "@ni", "mention selection uses the caret and UTF16 offsets after emoji")
+        check(nativeMentionQuery("hi@example.com", selection: NSRange(location: 14, length: 0)) == nil, "email addresses never open the mention picker")
+        check(nativeMentionQuery("@ni", selection: NSRange(location: 1, length: 2)) == nil, "selected text does not trigger mentions")
+        check(activeMentionChoices("Hi @15550101001!", choices: [choice]) == [choice], "selected mention survives punctuation")
+        check(activeMentionChoices("Hi @155501010019", choices: [choice]).isEmpty, "edited or removed mention cannot ping the old recipient")
+        let mentionDraft = NativeDraftState(drafts: ["chat": choice.token], attempts: [:], mentions: ["chat": [choice]])
+        let recoveredDraft = try JSONDecoder().decode(NativeDraftState.self, from: JSONEncoder().encode(mentionDraft))
+        check(recoveredDraft.mentions?["chat"] == [choice], "mention identity survives a draft restart")
+        let legacy = try JSONDecoder().decode(NativeDraftState.self, from: Data("{\"drafts\":{},\"attempts\":{}}".utf8))
+        check(legacy.mentions == nil, "previous native draft files remain readable")
+        FixtureProtocol.captured = []; FixtureProtocol.replies = [(200, Data([1, 2, 3]))]
+        let cachedPhoto = try await fixture.mediaData(photo)
+        check(cachedPhoto == Data([1, 2, 3]) && FixtureProtocol.captured.map(\.httpMethod) == ["GET"], "cached media loads directly without requesting platform recovery")
+        var missingPhoto = photo; missingPhoto.mediaUrl = nil
+        FixtureProtocol.captured = []; FixtureProtocol.replies = [(200, Data("{\"mediaUrl\":\"/media/recovered.png\"}".utf8)), (200, Data([4, 5, 6]))]
+        let recoveredPhoto = try await fixture.mediaData(missingPhoto)
+        check(recoveredPhoto == Data([4, 5, 6]) && FixtureProtocol.captured.map(\.httpMethod) == ["POST", "GET"], "undownloaded media recovers through the existing local attachment route")
+        FixtureProtocol.captured = []; FixtureProtocol.replies = [(200, Data("{\"mediaUrl\":\"https://example.com/private.png\"}".utf8))]
+        var refused = false
+        do { _ = try await fixture.mediaData(missingPhoto) } catch { refused = true }
+        check(refused && FixtureProtocol.captured.count == 1, "recovery never follows an external attachment URL")
+        FixtureProtocol.captured = []; FixtureProtocol.replies = [(503, Data("{\"error\":\"Attachment unavailable\"}".utf8))]
+        refused = false
+        do { _ = try await fixture.mediaData(photo, recover: true) } catch { refused = true }
+        check(refused && FixtureProtocol.captured.count == 1 && FixtureProtocol.captured.first?.url?.query == "force=1", "explicit retry forces recovery once and surfaces failures without a retry loop")
         let attempt = NativeSendAttempt(id: "client_fixture_123", body: "Synthetic draft")
         let journal = NativeDraftState(drafts: ["fixture-chat": attempt.body], attempts: ["fixture-chat": attempt])
         let restored = try JSONDecoder().decode(NativeDraftState.self, from: JSONEncoder().encode(journal))
@@ -89,6 +131,9 @@ final class FixtureProtocol: URLProtocol {
         check(!messagesAreGrouped(original, grouped), "different directions do not group")
         grouped = original; grouped.createdAt = "2026-11-27T15:00:00Z"
         check(!messagesAreGrouped(original, grouped), "large time gaps start a new message group")
+        var firstPerson = original; firstPerson.senderName = "Sam"; firstPerson.senderContactId = "person-a"
+        var secondPerson = firstPerson; secondPerson.senderContactId = "person-b"
+        check(!messagesAreGrouped(firstPerson, secondPerson), "same-name people retain separate avatar groups")
         let sharedJSON = Data("""
         {"pinned":[],"media":[{"id":"photo","body":"","direction":"in","createdAt":"2026-11-27T14:00:00Z","mediaType":"image","mediaUrl":null,"mediaName":"Example photo"},{"id":"file","body":"","direction":"in","createdAt":"2026-11-27T14:00:00Z","mediaType":"document","mediaUrl":"/media/example.pdf","mediaName":"Example.pdf"}],"links":[{"id":"link","messageId":"original","url":"https://example.com/article","body":"A link","createdAt":"2026-11-27T14:00:00Z"}]}
         """.utf8)
@@ -120,6 +165,10 @@ final class FixtureProtocol: URLProtocol {
                 let page = try await api.messages(chat.id); check(!page.messages.isEmpty, "existing message contract decodes without marking read")
                 let saved: SharedContent = try await api.get("api/conversations/\(chat.id)/shared")
                 check(saved.photos.count + saved.files.count <= saved.media.count, "live shared-items response decodes for native details")
+            }
+            if let group = chats.first(where: { $0.isGroup }) {
+                let members: [NativeMember] = try await api.get("api/conversations/\(group.id)/members")
+                check(!members.isEmpty, "live group member identities decode for mentions")
             }
             print("Live read-only contract verified. No messages sent or marked read.")
         }

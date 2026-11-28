@@ -7,6 +7,7 @@ import CryptoKit
     @Published private(set) var visible: [Conversation] = []
     @Published var selectedID: String?
     @Published var messages: [Message] = []
+    @Published var presentedPhoto: Message?
     @Published var filter: InboxFilter = .all { didSet { rebuildVisible() } }
     @Published var platform = "all" { didSet { rebuildVisible() } }
     @Published var search = "" { didSet { rebuildVisible() } }
@@ -24,6 +25,7 @@ import CryptoKit
     private var attempts: [String: NativeSendAttempt] = [:]
     @Published var networks: [NetworkStatus] = []
     @Published var drafts: [String: String] = [:]
+    @Published var draftMentions: [String: [NativeMentionChoice]] = [:]
     @Published var attachments: [String: URL] = [:]
     @Published var replies: [String: Message] = [:]
     @Published var sending = Set<String>()
@@ -79,6 +81,29 @@ import CryptoKit
         }
     }
     func flushDrafts() { draftSaveTask?.cancel(); saveDrafts() }
+    func rememberMention(_ choice: NativeMentionChoice, chatID: String) {
+        var choices = draftMentions[chatID] ?? []; choices.removeAll { $0.target == choice.target || $0.token == choice.token }; choices.append(choice)
+        draftMentions[chatID] = choices; saveDrafts()
+    }
+    func followMention(_ target: String, in chat: Conversation) async {
+        func normalized(_ value: String) -> String { value.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "@+")) }
+        if let known = conversations.first(where: {
+            !$0.isGroup && $0.platform == chat.platform && $0.account?.id == chat.account?.id &&
+            (normalized($0.contact.handle) == normalized(target) || $0.contact.externalKey == "\(chat.platform):\(target)")
+        }) { select(known.id); return }
+        guard !demo, ["telegram", "whatsapp"].contains(chat.platform), let account = chat.account?.id else {
+            chatError = "No saved chat for this person. Open the full workspace to find them."; return
+        }
+        let service = api
+        do {
+            struct Started: Decodable { var conversationId: String }
+            let result: Started = try await service.post("api/conversations/start", body: ["platform": chat.platform, "accountId": account, "target": target])
+            guard service === api, selectedID == chat.id else { return }
+            let snapshot: [Conversation] = try await service.get("api/conversations")
+            guard service === api, selectedID == chat.id else { return }
+            conversations = snapshot; select(result.conversationId)
+        } catch { if service === api, selectedID == chat.id { chatError = error.localizedDescription } }
+    }
     var serviceAddress: String { api.base.absoluteString }
     var canSend: Bool { selectedID != nil && !sending.contains(selectedID!) && !uncertainSends.contains(selectedID!) &&
         (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || attachments[selectedID!] != nil) }
@@ -192,7 +217,7 @@ import CryptoKit
             guard selectedID == id, service === api, !Task.isCancelled else { return }
             apply(page); chatError = nil
             if let attempt = attempts[id], let receipt = messages.first(where: { $0.id == attempt.id }) {
-                if drafts[id] == attempt.body { drafts[id] = "" }
+                if drafts[id] == attempt.body { drafts[id] = ""; draftMentions[id] = nil }
                 attempts[id] = nil; uncertainSends.remove(id)
                 sendErrors[id] = receipt.deliveryStatus == "unconfirmed" || receipt.deliveryStatus == "failed" ? "Delivery needs checking. Open the full workspace to review it." : nil
                 saveDrafts()
@@ -215,19 +240,29 @@ import CryptoKit
     func send() async {
         guard let chat = selected, canSend else { return }
         let text = draft, attachment = attachments[chat.id], reply = replies[chat.id]
+        let mentions = activeMentionChoices(text, choices: draftMentions[chat.id] ?? [])
         let clientID = "client_" + UUID().uuidString
         sending.insert(chat.id); sendErrors[chat.id] = nil
         defer { sending.remove(chat.id) }
         if demo {
-            messages.append(Message(id: clientID, body: text, direction: "out", createdAt: ISO8601DateFormatter().string(from: Date()), deliveryStatus: "sent"))
+            var message = Message(id: clientID, body: text, direction: "out", createdAt: ISO8601DateFormatter().string(from: Date()), deliveryStatus: "sent")
+            message.mentionNames = Dictionary(mentions.map { (String($0.token.dropFirst()), $0.name) }, uniquingKeysWith: { _, new in new })
+            messages.append(message); draftMentions[chat.id] = nil
             drafts[chat.id] = ""; attachments[chat.id] = nil; replies[chat.id] = nil; return
         }
         attempts[chat.id] = NativeSendAttempt(id: clientID, body: text)
         guard saveDrafts() else { attempts[chat.id] = nil; return }
         do {
-            let message = try await api.send(chat.id, body: text, clientID: clientID, attachment: attachment, replyID: reply?.id)
+            var message = try await api.send(chat.id, body: text, clientID: clientID, attachment: attachment, replyID: reply?.id, mentions: chat.platform == "whatsapp" ? mentions.map(\.target) : [])
+            for mention in activeMentionChoices(message.body, choices: mentions) {
+                let key = String(mention.token.dropFirst())
+                if message.mentionNames == nil { message.mentionNames = [:] }
+                if message.mentionTargets == nil { message.mentionTargets = [:] }
+                if message.mentionNames?[key] == nil { message.mentionNames?[key] = mention.name }
+                if message.mentionTargets?[key] == nil { message.mentionTargets?[key] = mention.target }
+            }
             if selectedID == chat.id { messages = mergeMessages(messages, [message]) }
-            if drafts[chat.id] == text { drafts[chat.id] = "" }
+            if drafts[chat.id] == text { drafts[chat.id] = ""; draftMentions[chat.id] = nil }
             if attachments[chat.id] == attachment { attachments[chat.id] = nil }
             if replies[chat.id]?.id == reply?.id { replies[chat.id] = nil }
             attempts[chat.id] = nil; uncertainSends.remove(chat.id); saveDrafts()
@@ -293,6 +328,7 @@ import CryptoKit
         defaults.set(base.absoluteString, forKey: "serviceURL")
         conversations = []; messages = []; selectedID = nil; drafts = [:]; attachments = [:]; replies = [:]; loading = true
         chatCache = NativeChatCache()
+        draftMentions = [:]
         attempts = [:]; uncertainSends = []; sendErrors = [:]; networks = []; searchHits = []
         search = ""; filter = .all; platform = "all"; chatError = nil; error = nil; online = false
         focusedMessageID = nil; hasMore = false; loadingChat = false
@@ -322,14 +358,14 @@ import CryptoKit
     private func loadDrafts() {
         guard !demo, let data = try? Data(contentsOf: draftURL) else { return }
         if let saved = try? JSONDecoder().decode(NativeDraftState.self, from: data) {
-            drafts = saved.drafts; attempts = saved.attempts; uncertainSends = Set(attempts.keys)
+            drafts = saved.drafts; attempts = saved.attempts; uncertainSends = Set(attempts.keys); draftMentions = saved.mentions ?? [:]
         } else if let legacy = try? JSONDecoder().decode([String: String].self, from: data) { drafts = legacy }
     }
     @discardableResult private func saveDrafts() -> Bool {
         guard !demo else { return true }
         do {
             try FileManager.default.createDirectory(at: draftURL.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            let data = try JSONEncoder().encode(NativeDraftState(drafts: drafts.filter { !$0.value.isEmpty }, attempts: attempts))
+            let data = try JSONEncoder().encode(NativeDraftState(drafts: drafts.filter { !$0.value.isEmpty }, attempts: attempts, mentions: draftMentions.filter { drafts[$0.key]?.isEmpty == false }))
             try data.write(to: draftURL, options: .atomic)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: draftURL.path)
             return true

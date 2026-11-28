@@ -76,6 +76,7 @@ struct InboxView: View {
                     .id(chat.id).inspectorColumnWidth(min: 280, ideal: 300, max: 340)
             }
         }
+        .sheet(item: $store.presentedPhoto) { PhotoLightbox(message: $0).environmentObject(store) }
         .sheet(isPresented: $showSettings) { NativeSettings().environmentObject(store) }
         .popover(isPresented: $showConnections) { ConnectionsPopover().environmentObject(store) }
         .onAppear { store.start() }
@@ -206,10 +207,7 @@ struct Avatar: View {
     var showNetwork = true
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
-            Circle().fill(Color(nsColor: .tertiaryLabelColor).opacity(0.2))
-                .overlay(Text(chat.initials).font(.system(size: size * 0.32, weight: .medium)).foregroundStyle(.primary))
-                .overlay { if let url = store.api.localMediaURL(chat.contact.avatarUrl) { LocalPhoto(url: url, avatar: true).clipShape(Circle()) } }
-                .frame(width: size, height: size)
+            PersonBubble(name: chat.name, identity: chat.contact.id ?? chat.contact.handle, avatarURL: chat.contact.avatarUrl, size: size)
             if showNetwork { Text(chat.platform == "x" ? "𝕏" : String(chat.network.prefix(1)))
                 .font(.system(size: 9, weight: .semibold)).foregroundStyle(.secondary)
                 .frame(width: 16, height: 16).background(.regularMaterial, in: Circle())
@@ -264,7 +262,7 @@ struct ConversationView: View {
                                     Text(message.date.formatted(.dateTime.month(.abbreviated).day().hour().minute()))
                                         .font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary).padding(.vertical, 12)
                                 }
-                                MessageBubble(message: message, isGroup: chat.isGroup, highlighted: store.focusedMessageID == message.id,
+                                MessageBubble(message: message, chat: chat, highlighted: store.focusedMessageID == message.id,
                                               firstInGroup: firstInGroup, lastInGroup: lastInGroup,
                                               latestOutgoing: message.id == items.last?.id)
                                     .padding(.top, firstInGroup && index > 0 ? 4 : 0)
@@ -335,8 +333,14 @@ struct ConversationView: View {
 
 struct MessageBubble: View {
     @EnvironmentObject var store: InboxStore
+    @Environment(\.colorScheme) private var colourScheme
     let message: Message
-    let isGroup: Bool
+    let chat: Conversation
+    @AppStorage("messageTextColour") private var textColour = "Default"
+    @AppStorage("bubbleColour") private var bubbleColour = "Blue"
+    @AppStorage("colourfulSenders") private var colourfulSenders = true
+    private var senderName: String { message.senderName ?? chat.name }
+    private var senderID: String { message.senderContactId ?? message.senderExternalKey ?? message.senderHandle ?? (chat.isGroup ? senderName : chat.contact.id ?? chat.contact.handle) }
     let highlighted: Bool
     let firstInGroup: Bool
     let lastInGroup: Bool
@@ -347,10 +351,16 @@ struct MessageBubble: View {
     }
     var body: some View {
         HStack(alignment: .bottom, spacing: 0) {
-            if message.outgoing { Spacer(minLength: 64) }
+            if message.outgoing { Spacer(minLength: 48) }
+            else {
+                Group {
+                    if lastInGroup { PersonBubble(name: senderName, identity: senderID, avatarURL: message.senderAvatarUrl ?? (chat.isGroup ? nil : chat.contact.avatarUrl)) }
+                    else { Color.clear.frame(width: 28, height: 28) }
+                }.padding(.trailing, 8).padding(.bottom, 2).accessibilityHidden(true)
+            }
             VStack(alignment: message.outgoing ? .trailing : .leading, spacing: 4) {
-                if isGroup && !message.outgoing && firstInGroup, let name = message.senderName {
-                    Text(name).font(.caption).foregroundStyle(.secondary).padding(.horizontal, 12)
+                if chat.isGroup && !message.outgoing && firstInGroup {
+                    Text(senderName).font(.caption.weight(.medium)).foregroundStyle(colourfulSenders ? ChatColour.forPerson(senderID).text(in: colourScheme) : .secondary).padding(.horizontal, 12)
                 }
                 VStack(alignment: .leading, spacing: 8) {
                     if message.preview { Text("Preview · syncing full message").font(.caption2).foregroundStyle(.secondary) }
@@ -360,20 +370,29 @@ struct MessageBubble: View {
                     }
                     if message.deletedAt != nil { Label("Message deleted", systemImage: "nosign").foregroundStyle(.secondary) }
                     else {
-                        if let media = store.api.localMediaURL(message.mediaUrl) {
-                            if message.mediaType == "image" || message.mediaType == "sticker" {
-                                LocalPhoto(url: media).frame(maxWidth: 320, maxHeight: 280).clipShape(RoundedRectangle(cornerRadius: 12))
-                            }
-                            Button { NSWorkspace.shared.open(media) } label: { Label(message.mediaName ?? "Open attachment", systemImage: message.mediaType == "audio" ? "waveform" : "arrow.down.doc") }.buttonStyle(.plain).font(.caption)
+                        if ["image", "sticker"].contains(message.mediaType ?? "") {
+                            Button { store.presentedPhoto = message } label: {
+                                PhotoThumbnail(message: message).frame(maxWidth: 320, maxHeight: 280).clipShape(RoundedRectangle(cornerRadius: 12))
+                            }.buttonStyle(.plain).accessibilityLabel("Open photo").help("Open photo")
+                        } else if message.mediaType == "audio" {
+                            VoiceNote(message: message)
+                        } else if let media = store.api.localMediaURL(message.mediaUrl) {
+                            Button { NSWorkspace.shared.open(media) } label: { Label(message.mediaName ?? "Open attachment", systemImage: "arrow.down.doc") }.buttonStyle(.plain).font(.callout)
                         } else if message.mediaType != nil {
                             Button { store.openWorkspace() } label: { Label("Download attachment in workspace", systemImage: "arrow.down.circle") }.buttonStyle(.plain).font(.callout)
                         }
-                        if !message.body.isEmpty { Text(message.body).font(.system(size: 16)).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }
+                        if !message.body.isEmpty && !(message.mediaType == "audio" && ["🎙 Voice message", "🎵 Audio", "Voice message", "[Voice message]", "[Audio]"].contains(message.body)) {
+                            NativeMessageText(message: message, platform: chat.platform)
+                                .environment(\.openURL, OpenURLAction { url in
+                                    guard url.scheme == "tmd-mention", let target = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "target" })?.value else { return .systemAction }
+                                    Task { await store.followMention(target, in: chat) }; return .handled
+                                })
+                        }
                     }
                 }
                 .padding(.horizontal, 12).padding(.vertical, 8)
-                .foregroundStyle(message.outgoing ? Color.white : Color.primary)
-                .background(message.outgoing ? Color(nsColor: .systemBlue) : Color(nsColor: .quaternaryLabelColor).opacity(0.9), in: shape)
+                .foregroundStyle(message.outgoing ? Color.white : (ChatColour(rawValue: textColour) ?? .system).text(in: colourScheme))
+                .background(message.outgoing ? (ChatColour(rawValue: bubbleColour) ?? .blue).bubble : Color(nsColor: .quaternaryLabelColor).opacity(0.9), in: shape)
                 .overlay(shape.strokeBorder(highlighted ? Color.accentColor : .clear, lineWidth: 2))
                 .help(message.date.formatted(date: .abbreviated, time: .shortened))
                 .contextMenu {
@@ -388,7 +407,7 @@ struct MessageBubble: View {
                 else if latestOutgoing && message.deliveryStatus == "sent" { Text("Sent").font(.caption2).foregroundStyle(.secondary).padding(.horizontal, 8) }
                 else if message.editedAt != nil { Text("Edited").font(.caption2).foregroundStyle(.secondary).padding(.horizontal, 8) }
             }.frame(maxWidth: 480, alignment: message.outgoing ? .trailing : .leading)
-            if !message.outgoing { Spacer(minLength: 64) }
+            if !message.outgoing { Spacer(minLength: 32) }
         }
     }
 }
@@ -397,6 +416,75 @@ struct Composer: View {
     @EnvironmentObject var store: InboxStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var textWidth: CGFloat = 400
+    @State private var caret = NSRange(location: 0, length: 0)
+    @State private var selectionRequest: ComposerSelection?
+    @State private var members: [NativeMember] = []
+    @State private var membersLoading = false
+    @State private var membersError: String?
+    @State private var mentionIndex = 0
+    @State private var dismissedQuery: NativeMentionQuery?
+    private var mentionQuery: NativeMentionQuery? {
+        guard ["telegram", "whatsapp", "x"].contains(chat.platform), let query = nativeMentionQuery(store.draft, selection: caret), query != dismissedQuery else { return nil }
+        return query
+    }
+    private var mentionResults: [(member: NativeMember, choice: NativeMentionChoice)] {
+        guard let query = mentionQuery else { return [] }
+        return Array(members.compactMap { member -> (NativeMember, NativeMentionChoice)? in
+            guard let choice = member.choice(platform: chat.platform), query.query.isEmpty || (member.name + " " + member.handle + " " + choice.token).localizedCaseInsensitiveContains(query.query) else { return nil }
+            return (member, choice)
+        }.prefix(6))
+    }
+    private func chooseMention(_ choice: NativeMentionChoice) {
+        guard let query = mentionQuery else { return }
+        let text = store.draft as NSString
+        guard NSMaxRange(query.range) <= text.length else { return }
+        store.draft = text.replacingCharacters(in: query.range, with: choice.token + " ")
+        store.rememberMention(choice, chatID: chat.id)
+        caret = NSRange(location: query.range.location + (choice.token as NSString).length + 1, length: 0)
+        selectionRequest = ComposerSelection(range: caret); dismissedQuery = nil; mentionIndex = 0
+    }
+    private func mentionKey(_ event: NSEvent) -> Bool {
+        guard mentionQuery != nil, !event.modifierFlags.contains(.command), !event.modifierFlags.contains(.option), !event.modifierFlags.contains(.shift) else { return false }
+        switch event.keyCode {
+        case 125: mentionIndex = min(mentionResults.count - 1, mentionIndex + 1); return true
+        case 126: mentionIndex = max(0, mentionIndex - 1); return true
+        case 36, 76, 48:
+            if !mentionResults.isEmpty { chooseMention(mentionResults[max(0, min(mentionIndex, mentionResults.count - 1))].choice) }
+            return true
+        case 53: dismissedQuery = mentionQuery; return true
+        default: return false
+        }
+    }
+    private func loadMembers() async {
+        membersLoading = true; membersError = nil
+        defer { membersLoading = false }
+        do {
+            let result: [NativeMember]
+            if store.demo { result = DemoData.members }
+            else if chat.isGroup { result = try await store.api.get("api/conversations/\(chat.id)/members") }
+            else { result = store.conversations.filter { !$0.isGroup && $0.platform == chat.platform && $0.account?.id == chat.account?.id }.map { NativeMember(id: $0.contact.id ?? $0.id, name: $0.name, handle: $0.contact.handle, externalKey: $0.contact.externalKey, avatarUrl: $0.contact.avatarUrl) } }
+            guard !Task.isCancelled else { return }; members = result
+        } catch { if !Task.isCancelled { membersError = "People could not load." } }
+    }
+    private var mentionPicker: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            if membersLoading { ProgressView("Finding people…").controlSize(.small).padding(12) }
+            else if let error = membersError { HStack { Text(error); Button("Retry") { Task { await loadMembers() } } }.font(.callout).padding(12) }
+            else if mentionResults.isEmpty { Text(chat.isGroup ? "No matching members with a mentionable account." : "No matching contacts.").font(.callout).foregroundStyle(.secondary).padding(12) }
+            ForEach(Array(mentionResults.enumerated()), id: \.element.member.id) { index, result in
+                Button { chooseMention(result.choice) } label: {
+                    HStack(spacing: 10) {
+                        PersonBubble(name: result.member.name, identity: result.member.id, avatarURL: result.member.avatarUrl)
+                        VStack(alignment: .leading, spacing: 2) { Text(result.member.name).font(.callout.weight(.medium)); Text(result.choice.token).font(.caption).foregroundStyle(.secondary) }
+                        Spacer()
+                        if index == mentionIndex { Image(systemName: "return").font(.caption).foregroundStyle(.secondary) }
+                    }.padding(8).contentShape(Rectangle()).background(index == mentionIndex ? Color.accentColor.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 8))
+                }.buttonStyle(.plain).accessibilityLabel("Mention \(result.member.name)")
+            }
+        }.padding(4).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.quaternary)).padding(.leading, 40)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+    }
     let chat: Conversation
     private var textHeight: CGFloat {
         let text = store.draft.isEmpty ? " " : store.draft + " "
@@ -405,6 +493,7 @@ struct Composer: View {
     }
     var body: some View {
         VStack(spacing: 8) {
+            if mentionQuery != nil { mentionPicker }
             if let error = store.currentSendError {
                 HStack(alignment: .top, spacing: 8) { Image(systemName: "exclamationmark.circle"); Text(error).fixedSize(horizontal: false, vertical: true); Button("Review") { store.openWorkspace() } }.font(.caption).foregroundStyle(.secondary)
             }
@@ -421,7 +510,7 @@ struct Composer: View {
                 HStack(alignment: .bottom, spacing: 4) {
                     ZStack(alignment: .topLeading) {
                         if store.draft.isEmpty { Text(chat.translationEnabled == true ? "Message · translating" : "Message").font(.system(size: 16)).foregroundStyle(.secondary).padding(.top, 7).padding(.leading, 8).allowsHitTesting(false) }
-                        NativeComposerEditor(text: Binding(get: { store.draft }, set: { store.draft = $0 }), label: "Message on \(chat.network)", send: { Task { await store.send() } })
+                        NativeComposerEditor(text: Binding(get: { store.draft }, set: { store.draft = $0 }), label: "Message on \(chat.network)", send: { Task { await store.send() } }, selectionChanged: { caret = $0 }, handleKey: mentionKey, selectionRequest: selectionRequest)
                             .frame(height: textHeight)
                             .background(GeometryReader { geometry in Color.clear.onAppear { textWidth = geometry.size.width }.onChange(of: geometry.size.width) { _, width in textWidth = width } })
                     }
@@ -434,7 +523,10 @@ struct Composer: View {
             }
             if chat.translationEnabled == true { Text("Translating to \(chat.translationLanguageName ?? "selected language")").font(.caption2).foregroundStyle(.secondary) }
         }
+        .task(id: chat.id) { await loadMembers() }
+        .onChange(of: mentionQuery?.query) { _, _ in mentionIndex = 0 }
         .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: textHeight)
+        .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: mentionQuery != nil)
         .frame(maxWidth: 1000).frame(maxWidth: .infinity)
     }
 }
@@ -463,6 +555,9 @@ struct NativeSettings: View {
     @EnvironmentObject var store: InboxStore
     @Environment(\.dismiss) var dismiss
     @AppStorage("appearance") var appearance = "system"
+    @AppStorage("messageTextColour") private var textColour = "Default"
+    @AppStorage("bubbleColour") private var bubbleColour = "Blue"
+    @AppStorage("colourfulSenders") private var colourfulSenders = true
     @State private var address = ""
     @State private var error: String?
     var body: some View {
@@ -471,6 +566,11 @@ struct NativeSettings: View {
             Form {
                 Picker("Appearance", selection: $appearance) { Text("System").tag("system"); Text("Light").tag("light"); Text("Dark").tag("dark") }.pickerStyle(.segmented)
                 LabeledContent("Glass", value: TMDHasLiquidGlass() ? "Liquid Glass" : "Native translucency")
+                Section("Messages") {
+                    Picker("Text colour", selection: $textColour) { ForEach(ChatColour.allCases) { Text($0.rawValue).tag($0.rawValue) } }
+                    Picker("Your bubbles", selection: $bubbleColour) { ForEach(ChatColour.allCases.filter { $0 != .system }) { Text($0.rawValue).tag($0.rawValue) } }
+                    Toggle("Colour group sender names", isOn: $colourfulSenders)
+                }
                 Section("Local inbox") {
                     TextField("Service address", text: $address)
                     Text("Uses the accounts already connected in your workspace. No second sign-in or extra sync session.").font(.caption).foregroundStyle(.secondary)

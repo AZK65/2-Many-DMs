@@ -15,7 +15,6 @@ struct ConversationDetails: View {
     @State private var actionError: String?
     @State private var updating = false
     @State private var copied: String?
-    @State private var photo: Message?
     @Namespace private var tabSelection
     private var motion: Animation? { reduceMotion ? nil : .smooth(duration: 0.24) }
 
@@ -65,13 +64,7 @@ struct ConversationDetails: View {
         .background(.regularMaterial)
         .task(id: chat.id + "|" + (store.messages.last?.id ?? "")) { await load() }
         .onExitCommand(perform: close)
-        .sheet(item: $photo) { item in
-            VStack(spacing: 16) {
-                HStack { Text(item.mediaName ?? "Photo").font(.headline); Spacer(); Button("Done") { photo = nil }.keyboardShortcut(.cancelAction) }
-                SharedPhotoContent(message: item).frame(maxWidth: .infinity, maxHeight: .infinity)
-                Text(item.date.formatted(date: .abbreviated, time: .shortened)).font(.caption).foregroundStyle(.secondary)
-            }.padding(24).frame(minWidth: 500, idealWidth: 660, minHeight: 420, idealHeight: 560)
-        }
+
     }
 
     private func quickAction(_ name: String, icon: String, action: @escaping () -> Void) -> some View {
@@ -139,8 +132,8 @@ struct ConversationDetails: View {
             sharedState(empty: content?.photos.isEmpty != false, title: "No saved photos", icon: "photo.on.rectangle")
             LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
                 ForEach(content?.photos ?? []) { item in
-                    Button { photo = item } label: {
-                        SharedPhotoContent(message: item).frame(height: 112).frame(maxWidth: .infinity)
+                    Button { store.presentedPhoto = item } label: {
+                        PhotoThumbnail(message: item).frame(height: 112).frame(maxWidth: .infinity)
                             .background(.quaternary).clipShape(RoundedRectangle(cornerRadius: 10))
                     }.buttonStyle(.plain).help(item.mediaName ?? "Open photo").accessibilityLabel(item.mediaName ?? "Open shared photo")
                 }
@@ -223,21 +216,5 @@ struct ConversationDetails: View {
             guard !Task.isCancelled else { return }
             content = result; loading = false
         } catch { if !Task.isCancelled { loadError = "Shared items could not load. Your chat is still available."; loading = false } }
-    }
-}
-
-private struct SharedPhotoContent: View {
-    @EnvironmentObject var store: InboxStore
-    let message: Message
-    var body: some View {
-        if store.demo {
-            ZStack {
-                LinearGradient(colors: [.indigo.opacity(0.5), .cyan.opacity(0.2)], startPoint: .top, endPoint: .bottom)
-                Image(systemName: "mountain.2.fill").font(.system(size: 54)).foregroundStyle(.white.opacity(0.8))
-            }.accessibilityLabel("Sample landscape")
-        } else if let url = store.api.localMediaURL(message.mediaUrl) { LocalPhoto(url: url) }
-        else {
-            VStack(spacing: 8) { Image(systemName: "photo"); Text("Photo not downloaded").font(.caption); Button("Open in workspace") { store.openWorkspace() }.font(.caption) }
-        }
     }
 }

@@ -30,13 +30,18 @@ Both app bundles are built locally and ad hoc signed by default. A Developer ID 
 - Chat and saved-message search, including jumping to a result.
 - Recent messages, explicit older-history loading, and connection status.
 - Text messages, one attachment up to 25 MB, replies and selectable/copyable text.
-- Downloaded photos and avatars from the local service.
+- Coloured avatar bubbles in the sidebar and alongside grouped incoming messages; distinct group sender colours.
+- Settings for text and outgoing bubble colours, adapted to light and dark appearances.
+- Click photos in the chat or Details to open a native lightbox. Pinch, double-click or use the zoom buttons; Escape closes it. Missing images can be recovered from the local service.
+- Inline voice playback with play/pause, seeking, duration, 1×/1.5×/2× speed and download retry. Starting another note pauses the first; leaving a chat stops playback.
+- Mention suggestions for observed WhatsApp/Telegram/X group members. Type `@`, filter by name, select with arrows and Return/Tab, or dismiss with Escape. WhatsApp retains the exact participant identity in saved drafts and sends it with the message. Telegram/X use real usernames; unsupported pings are not fabricated.
+- Click a mention to open the matching account’s chat. Telegram and WhatsApp can resolve a new direct conversation through the existing service; this does not send a message.
 - Per-chat drafts, persistent protection for a send interrupted by a crash or timeout, and visible failed/unknown delivery states.
 - System, light and dark appearances; native menu and accessibility labels.
 - Live inbox events with a polling fallback for older local services.
 - Opened conversations reappear from a bounded memory cache while refreshing; unchanged inbox snapshots do not rebuild the list.
 - Grouped message bubbles, smooth new-message scrolling, and an AppKit composer that preserves the caret, undo and input-method composition.
-- A sliding Details inspector with copyable contact information, pin/done controls, shared photos, a photo viewer, links, files and pinned messages. Shared items come from the saved-history service, independently of the visible message page.
+- A sliding Details inspector with copyable contact information, pin/done controls, shared photos, links, files and pinned messages. Shared items come from the saved-history service, independently of the visible message page.
 
 Keyboard shortcuts: **⌘F** search, **⌘I** show/hide Details, **Return** or **⌘Return** send, **⇧Return** or **⌥Return** new line, **⌘R** refresh, **⌘,** settings, **⇧⌘O** open the selected chat in the full workspace. Click the contact name to open Details; its X closes it.
 
@@ -46,7 +51,7 @@ Account setup, translation/OCR controls, edit/delete/reactions, group administra
 
 On macOS 26, the composer uses Apple's documented `NSGlassEffectView`. A small Objective-C bridge resolves that public class at runtime so the package can also compile with older command-line SDKs. Older systems and Reduce Transparency use `NSVisualEffectView` instead. Content remains on ordinary surfaces; glass is reserved for controls.
 
-Reduce Motion disables message, composer, Details-panel and tab animations. New incoming messages scroll into view only when you are already at the bottom; a new-message control appears while you are reading earlier messages. Exact message times remain available on hover.
+Reduce Motion disables message, composer, mention-picker, photo-zoom, Details-panel and tab animations. These use SwiftUI’s native spring animations. New incoming messages scroll into view only when you are already at the bottom; a new-message control appears while you are reading earlier messages. Exact message times remain available on hover.
 
 ## Data and delivery
 
@@ -63,4 +68,4 @@ bash mac-native/test.sh
 bash mac-native/test.sh --live
 ```
 
-The contract checks cover loopback isolation, URL encoding, overlapping history, conservative X preview suppression, preserving edits/deletions/media/delivery, ambiguous-send behavior, and restoring an in-flight identity. Build verification and UI review should cover light/dark appearances, a narrow sidebar, search, per-chat drafts, preview sending, and keyboard controls. A live platform send is a separate test requiring an authorized recipient.
+The contract checks cover loopback isolation, URL encoding, overlapping history, conservative X preview suppression, preserving edits/deletions/media/delivery, ambiguous-send behavior, restoring an in-flight identity, caret-aware mentions, mention persistence/payloads, same-name sender grouping, and local media download/recovery failures. Build verification and UI review should cover light/dark appearances, a narrow sidebar, search, per-chat drafts, preview sending, and keyboard controls. A live platform send is a separate test requiring an authorized recipient.
