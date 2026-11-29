@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import { NextRequest, NextResponse } from "next/server";
-import { livePlatformStatuses } from "@/lib/connection-status";
+import { liveAccountStatuses, livePlatformStatuses } from "@/lib/connection-status";
 import {
   kickstartManagedSyncService,
   managedSyncServiceLoaded,
@@ -410,5 +410,5 @@ export async function POST(req: NextRequest) {
 export async function GET() {
   const response = await controlFetch("/status", undefined, 3000);
   const raw = response?.ok ? await response.json().catch(() => null) : null;
-  return NextResponse.json({ ok: true, ...snapshot(), platforms: livePlatformStatuses(raw) });
+  return NextResponse.json({ ok: true, ...snapshot(), platforms: livePlatformStatuses(raw), accounts: liveAccountStatuses(raw) });
 }

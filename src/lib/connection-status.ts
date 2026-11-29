@@ -13,6 +13,15 @@ export function accountStatusView(_account: { status: string }, live?: { state: 
   return { connected: false, label: live ? "Not running" : "Status unavailable", tone: "attention" } as const;
 }
 
+export function liveAccountStatuses(raw: Record<string, unknown> | null) {
+  if (!Array.isArray(raw?.accounts)) return [];
+  return raw.accounts.flatMap((account: Record<string, unknown>) => {
+    if (!account || typeof account.accountId !== "string" || typeof account.platform !== "string") return [];
+    const status = livePlatformStatuses({ [account.platform]: account })[account.platform];
+    return status ? [{ ...status, accountId: account.accountId, label: typeof account.label === "string" ? account.label : undefined }] : [];
+  });
+}
+
 // Restart logs are historical; connection badges must use a fresh snapshot.
 // Explicitly select fields so QR credentials are never copied into restart logs.
 export function livePlatformStatuses(raw: Record<string, unknown> | null) {

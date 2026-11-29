@@ -210,3 +210,24 @@ test("a ready fallback can send while its initial history scan is still running"
   assert.equal((await adapter.send("100-200", "Live during browser restore")).messageExternalId, "x:confirmed");
   history.resolve(); await switching; await adapter.stop();
 });
+
+
+test("manual resync refreshes the unlocked inbox without discarding history checkpoints", async t => {
+  const f = await fixture(t, async () => ({ cursor: "600", count: 25, hasMore: true }));
+  await f.adapter.restoreNext();
+  const before = JSON.parse(fs.readFileSync(f.checkpoint, "utf8")).jobs;
+  const inboxCalls = f.calls.filter(c => c.method === "inbox").length;
+  await f.adapter.resync();
+  assert.equal(f.calls.filter(c => c.method === "inbox").length, inboxCalls + 1);
+  assert.equal(f.calls.filter(c => c.method === "unlock").length, 1);
+  assert.deepEqual(JSON.parse(fs.readFileSync(f.checkpoint, "utf8")).jobs, before);
+});
+
+test("hybrid resync stays on its unlocked primary without launching the fallback", async () => {
+  let refreshed = 0, browser = 0;
+  const adapter = new XHybridAdapter({ accountId: "fixture", primary: fakeConnector({ resync: async () => { refreshed++; } }), browserFactory: () => { browser++; return fakeConnector(); } });
+  await adapter.start(async () => {});
+  await adapter.resync();
+  assert.equal(refreshed, 1); assert.equal(browser, 0);
+  await adapter.stop();
+});

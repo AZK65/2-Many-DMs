@@ -5,6 +5,7 @@ import { AnimatePresence, motion } from "motion/react";
 import { PLATFORMS, type Platform } from "@/lib/platforms";
 import { CheckIcon, CloseIcon, RefreshIcon } from "./icons";
 import { syncHealthView, type SyncHealth } from "@/lib/sync-health";
+import { ConnectorResyncControl } from "./ConnectorResyncControl";
 import { WorkspaceMenu } from "./WorkspaceMenu";
 
 type RestartPhase =
@@ -23,6 +24,8 @@ type RestartLog = {
 };
 
 type PlatformStatus = {
+  accountId?: string;
+  label?: string;
   platform: string;
   state: "starting" | "qr" | "ready" | "disconnected" | "disabled";
   detail?: string;
@@ -38,6 +41,7 @@ type RestartSnapshot = {
   pid: number | null;
   logs: RestartLog[];
   platforms: Record<string, PlatformStatus>;
+  accounts?: PlatformStatus[];
   running: boolean;
   error?: string;
 };
@@ -124,7 +128,7 @@ export function SyncRestartControl({
       setSnapshot(next);
       return next;
     } catch {
-      setSnapshot((previous) => ({ ...previous, platforms: {} }));
+      setSnapshot((previous) => ({ ...previous, platforms: {}, accounts: [] }));
       return null;
     }
   }
@@ -194,7 +198,7 @@ export function SyncRestartControl({
     });
   }, [snapshot.logs.length]);
 
-  const visiblePlatforms = Object.values(snapshot.platforms).filter(
+  const visiblePlatforms = (snapshot.accounts?.length ? snapshot.accounts : Object.values(snapshot.platforms)).filter(
     (platform) => platform.state !== "disabled",
   );
   const statusPhase: RestartPhase = active ? snapshot.phase
@@ -300,9 +304,9 @@ export function SyncRestartControl({
                 >
                   <span>
                     <span className="block text-sm font-semibold text-slate-800 dark:text-neutral-100">
-                      {active ? "Restarting sync" : "Restart sync"}
+                      {active ? "Restarting all connectors" : "Restart all connectors"}
                     </span>
-                    <span className="block text-xs text-slate-500 dark:text-neutral-400">Reconnect Telegram, WhatsApp, and X</span>
+                    <span className="block text-xs text-slate-500 dark:text-neutral-400">Restart the entire sync service</span>
                   </span>
                   <motion.span
                     animate={active ? { rotate: 360 } : { rotate: 0 }}
@@ -346,19 +350,23 @@ export function SyncRestartControl({
 
                   {visiblePlatforms.length > 0 && (
                     <div className="space-y-2 px-4 pb-3">
-                  {visiblePlatforms.slice(0, 3).map((platform) => {
+                  {visiblePlatforms.map((platform) => {
                     const key = platform.platform as Platform;
                     const meta = PLATFORMS[key];
+                    const platformName = meta?.label || platform.platform;
+                    const accountLabel = platform.label?.trim();
+                    const displayName = accountLabel && !accountLabel.toLowerCase().startsWith(platformName.toLowerCase()) ? `${platformName} · ${accountLabel}` : accountLabel || platformName;
                     const healthView = syncHealthView(platform);
                     return (
                       <div
-                        key={platform.platform}
+                        key={platform.accountId || platform.platform}
                         className="min-w-0 rounded-lg bg-slate-50 p-2 dark:bg-[#1F1F1F]"
                       >
                         <div className="flex items-center justify-between gap-2">
-                        <p className="text-xs font-semibold text-slate-700 dark:text-neutral-200">{meta?.label || platform.platform}</p>
+                        <p className="min-w-0 break-words text-xs font-semibold text-slate-700 dark:text-neutral-200">{displayName}</p>
                         <span className="text-xs text-slate-500 dark:text-neutral-400">{statusLabel(platform)}</span>
                         </div>
+                        {platform.accountId && <ConnectorResyncControl accountId={platform.accountId} label={displayName} disabled={active} />}
                         <p className={`mt-1 text-xs font-medium ${
                           healthView.tone === "success"
                             ? "text-emerald-600 dark:text-emerald-400"

@@ -24,6 +24,7 @@ import { DiscordSearchConnect, DiscordConnect } from "./DiscordSearchConnect";
 import { TelegramConnect } from "./TelegramConnect";
 import { XConnect } from "./XConnect";
 import { WhatsAppConnect } from "./WhatsAppConnect";
+import { ConnectorResyncControl } from "./ConnectorResyncControl";
 import { SavedConnection } from "./ConnectSetup";
 import { accountStatusView } from "@/lib/connection-status";
 import { xNeedsUnlock, type XUnlockState } from "@/lib/x-unlock-state";
@@ -821,10 +822,11 @@ export function SettingsModal({ onClose, initialPage = "general" }: { onClose: (
                                   <span className="grid h-10 w-10 shrink-0 place-items-center rounded-lg text-white" style={{ backgroundColor: PLATFORMS[platform].bg }}>
                                     <PlatformGlyph platform={platform as Platform} className="h-5 w-5" />
                                   </span>
-                                  <div className="min-w-0 flex-1">
+                                  <div className="min-w-0 flex-1 basis-40">
                                     <div className="truncate text-sm font-semibold text-slate-900 dark:text-neutral-100">{account.label || PLATFORMS[platform].label}</div>
                                     <div className="mt-0.5 truncate text-xs text-slate-400 dark:text-neutral-500">{account.driver ? DRIVER_LABEL[account.driver] || account.driver : "Standard connection"}{detail ? ` · ${detail}` : ""}</div>
                                   </div>
+                                  <ConnectorResyncControl accountId={account.id} label={`${PLATFORMS[platform].label}${account.label ? ` · ${account.label}` : ""}`} disabled={!workerRunning} />
                                   {["telegram", "whatsapp", "x"].includes(platform) ? <button type="button" aria-label={`Open ${account.label || PLATFORMS[platform].label} setup`} onClick={() => setSetupAccount(account)} className={`shrink-0 rounded-lg px-2.5 py-1 text-xs font-semibold transition-opacity hover:opacity-75 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent ${statusClass}`}>{platform === "x" && xNeedsUnlock(live) ? "Unlock chats" : status.label} ›</button> : <span className={`shrink-0 rounded-lg px-2.5 py-1 text-xs font-semibold ${statusClass}`}>{status.label}</span>}
                                 </div>
                                 {needsWhatsAppQr && (

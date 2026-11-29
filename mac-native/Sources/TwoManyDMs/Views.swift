@@ -534,20 +534,35 @@ struct Composer: View {
 struct ConnectionsPopover: View {
     @EnvironmentObject var store: InboxStore
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        ScrollView { VStack(alignment: .leading, spacing: 16) {
             Text("Connections").font(.headline)
             Text("Using your existing local accounts.").font(.caption).foregroundStyle(.secondary)
             ForEach(store.networks) { network in
-                HStack(alignment: .top, spacing: 12) {
-                    Circle().fill(network.state == "ready" ? Color.green : Color.orange).frame(width: 6, height: 6).padding(.top, 5)
-                    VStack(alignment: .leading, spacing: 4) { Text(network.name).font(.callout.weight(.medium)); if !network.detail.isEmpty { Text(network.detail).font(.caption).foregroundStyle(.secondary) } }
-                    Spacer(); Text(network.state == "ready" ? "Connected" : network.state.capitalized).font(.caption).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(alignment: .top, spacing: 10) {
+                        Circle().fill(network.state == "ready" ? Color.green : Color.orange).frame(width: 6, height: 6).padding(.top, 5)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(network.name).font(.callout.weight(.medium))
+                            Text(network.state == "ready" ? "Connected" : network.state.capitalized).font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 8)
+                        if let accountId = network.accountId {
+                            Button { Task { await store.resync(network) } } label: {
+                                Label(store.resyncing.contains(accountId) ? "Resyncing…" : "Resync", systemImage: "arrow.clockwise")
+                            }.buttonStyle(.borderless).font(.caption).disabled(store.resyncing.contains(accountId) || !store.online)
+                                .help("Refresh only \(network.name). Saved history is kept.").accessibilityLabel("Resync \(network.name)")
+                        }
+                    }
+                    if !network.detail.isEmpty { Text(network.detail).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+                    if let accountId = network.accountId, let feedback = store.resyncFeedback[accountId] {
+                        Text(feedback).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             }
             if store.networks.isEmpty { Text("Start the local service to see your accounts.").font(.callout).foregroundStyle(.secondary) }
             Divider()
             Button("Manage connections in workspace") { store.openWorkspace() }
-        }.padding(24).frame(width: 340)
+        }.padding(24) }.frame(width: 340).frame(idealHeight: min(560, CGFloat(store.networks.count * 140 + 150)), maxHeight: 560)
     }
 }
 

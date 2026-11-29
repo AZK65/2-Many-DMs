@@ -65,6 +65,13 @@ export class XHybridAdapter implements Adapter {
       if (this.fallbackPending && !this.sending) void this.useBrowser().catch(() => {});
     }
   }
+  async resync() {
+    if (this.switching) await this.switching;
+    if (this.stopped) throw new Error("X is disconnected");
+    if (this.active.resync) await this.active.resync();
+    else if (this.active.recover) await this.active.recover();
+    else throw new Error("Open X connection settings to reconnect");
+  }
   refreshRecent(chat: string, context?: OutboundSendContext) { this.active.refreshRecent?.(chat, context); }
   async requestHistory(...args: Parameters<NonNullable<Adapter["requestHistory"]>>) { await this.active.requestHistory?.(...args); }
   async markRead(...args: Parameters<NonNullable<Adapter["markRead"]>>) { await this.active.markRead?.(...args); }

@@ -97,7 +97,28 @@ struct ConversationUpdate: Decodable {
 struct SendEnvelope: Decodable { var message: Message?; var error: String?; var pending: Bool? }
 struct SearchHit: Decodable, Identifiable { var id: String; var conversationId: String; var body: String; var createdAt: String }
 struct SearchPage: Decodable { var results: [SearchHit]; var hasMore: Bool? }
-struct NetworkStatus: Identifiable, Equatable { var id: String; var name: String; var state: String; var detail: String }
+struct NetworkStatus: Identifiable, Equatable { var id: String; var name: String; var state: String; var detail: String; var accountId: String? = nil }
+struct ConnectorResyncResult: Decodable {
+    var resync: Progress?
+    struct Progress: Decodable { var accountId: String; var phase: String; var busy: Bool; var message: String }
+}
+func networkStatuses(from data: Data, now: Date = Date()) -> [NetworkStatus]? {
+    guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any], let platforms = root["platforms"] as? [String: Any] else { return nil }
+    let accounts = platforms["accounts"] as? [[String: Any]] ?? []
+    let values = accounts.isEmpty ? ["telegram", "whatsapp", "x", "discord", "gmail"].compactMap { platforms[$0] as? [String: Any] } : accounts
+    return values.compactMap { value in
+        guard let platform = value["platform"] as? String, let state = value["state"] as? String else { return nil }
+        let accountId = value["accountId"] as? String
+        let sync = value["sync"] as? [String: Any]
+        let retry = (sync?["retryAt"] as? Double).map { Date(timeIntervalSince1970: $0 / 1000) > now } ?? false
+        let queued = sync?["pendingChats"] as? Int ?? 0
+        let detail = retry ? "Waiting for platform retry" : queued > 0 ? "\(queued) chats restoring older history" : (value["detail"] as? String ?? "")
+        let platformName = platform == "x" ? "X" : platform == "whatsapp" ? "WhatsApp" : platform.capitalized
+        let label = (value["label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let name = label.isEmpty ? platformName : label.lowercased().hasPrefix(platformName.lowercased()) ? label : "\(platformName) · \(label)"
+        return NetworkStatus(id: accountId ?? platform, name: name, state: state, detail: detail, accountId: accountId)
+    }
+}
 struct SharedContent: Decodable {
     var pinned: [Message]
     var media: [Message]

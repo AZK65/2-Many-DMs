@@ -30,6 +30,7 @@ import type {
 
 import { startOcrIndexer } from "./ocr";
 import { ConnectorOperations } from "./connector-operations";
+import { ConnectorResync, ResyncError } from "./connector-resync";
 import { MessageMutations } from "./message-mutations";
 import { GroupMembership } from "./group-membership";
 import { acquireWorkerLocks } from "./worker-lock";
@@ -48,6 +49,7 @@ const adapters = new Map<string, Adapter>();
 const accountMeta = new Map<string, { platform: string; label: string | null }>();
 const accountVersions = new Map<string, string>();
 const connectorOperations = new ConnectorOperations<Adapter>();
+const connectorResync = new ConnectorResync(adapters, connectorOperations);
 const messageMutations = new MessageMutations(prisma, id => adapters.get(id), (adapter, task) => connectorOperations.send(adapter, task));
 const groupMembership = new GroupMembership(prisma, id => adapters.get(id), (adapter, task) => connectorOperations.send(adapter, task));
 let adapterReload: Promise<void> | undefined;
@@ -545,6 +547,24 @@ function resolveAdapter(body: {
 function startControlServer(): Promise<void> {
   const port = Number(process.env.SYNC_CONTROL_PORT || 4001);
   controlServer = http.createServer(async (req, res) => {
+      if (req.url?.split("?")[0] === "/accounts/resync" && ["GET", "POST"].includes(req.method || "")) {
+        res.setHeader("Content-Type", "application/json");
+        res.setHeader("Cache-Control", "no-store");
+        if (!["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress || "") || req.headers.origin) {
+          res.writeHead(403); return res.end(JSON.stringify({ error: "Local workspace requests only." }));
+        }
+        try {
+          if (shuttingDown) throw new ResyncError("The sync service is restarting. Try again once it is running.", 503);
+          const accountId = new URL(req.url, "http://localhost").searchParams.get("accountId");
+          if (!accountId || accountId.length > 200) throw new ResyncError("Choose a specific account to resync.", 400);
+          const result = req.method === "POST" ? connectorResync.start(accountId) : connectorResync.get(accountId);
+          res.writeHead(result?.busy ? 202 : 200);
+          return res.end(JSON.stringify({ resync: result }));
+        } catch (error) {
+          res.writeHead(error instanceof ResyncError ? error.status : 500);
+          return res.end(JSON.stringify({ error: error instanceof ResyncError ? error.message : "Could not resync this connection." }));
+        }
+      }
       if (req.method === "POST" && ["/group/members/resolve", "/group/members/add"].includes(req.url || "")) {
         res.setHeader("Content-Type", "application/json");
         if (!["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress || "") || req.headers.origin) {

@@ -144,6 +144,15 @@ final class FixtureProtocol: URLProtocol {
             var unsafe = shared.links[0]; unsafe.url = destination
             check(unsafe.safeURL == nil, "shared links reject unsafe schemes or embedded credentials")
         }
+        let connectionData = Data("""
+        {"platforms":{"accounts":[{"accountId":"one","platform":"telegram","label":"Personal","state":"ready"},{"accountId":"two","platform":"telegram","label":"Work","state":"starting"}]}}
+        """.utf8)
+        let connectionRows = networkStatuses(from: connectionData) ?? []
+        check(connectionRows.map(\.id) == ["one", "two"], "two same-platform accounts keep independent resync identities")
+        check(connectionRows.map(\.accountId) == ["one", "two"], "native resync uses account IDs, never a platform fallback")
+        check(connectionRows.map(\.name) == ["Telegram · Personal", "Telegram · Work"], "connection rows identify platform and account")
+        let legacyConnections = networkStatuses(from: Data("{\"platforms\":{\"x\":{\"platform\":\"x\",\"state\":\"ready\"}}}".utf8))
+        check(legacyConnections?.first?.accountId == nil, "legacy aggregate statuses cannot resync an arbitrary account")
         let formatter = ISO8601DateFormatter()
         let bulk = (0..<5000).map { index in
             Conversation(id: "bulk-\(index)", platform: "x", unread: 0,

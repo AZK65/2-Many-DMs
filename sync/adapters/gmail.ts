@@ -115,7 +115,16 @@ export class GmailAdapter implements Adapter {
     }
   }
 
-  private async sync(): Promise<void> {
+  private syncPromise?: Promise<void>;
+  private sync(): Promise<void> {
+    if (!this.syncPromise) this.syncPromise = this.readThreads().finally(() => { this.syncPromise = undefined; });
+    return this.syncPromise;
+  }
+  async resync(): Promise<void> {
+    await this.ensureReady();
+    await this.sync();
+  }
+  private async readThreads(): Promise<void> {
     const list = await this.api(`/threads?maxResults=75&q=${encodeURIComponent("newer_than:90d -in:spam -in:trash")}`);
     for (const thread of list.threads || []) await this.ingestThread(thread.id).catch((error) => console.error("[gmail] thread error", thread.id, error));
   }

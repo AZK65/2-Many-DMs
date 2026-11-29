@@ -37,5 +37,5 @@ enum DemoData {
         var photo = message("sample-photo", "", "in", -7200); photo.mediaType = "image"; photo.mediaName = "Sample landscape"
         return SharedContent(pinned: [], media: [photo], links: [SharedLink(id: "sample-link", messageId: "demo-message-1", url: "https://example.com/studio", body: "Studio inspiration", createdAt: photo.createdAt)])
     }
-    static let networks = [NetworkStatus(id: "telegram", name: "Telegram", state: "ready", detail: "Live messages connected"), NetworkStatus(id: "whatsapp", name: "WhatsApp", state: "ready", detail: "Live messages connected"), NetworkStatus(id: "x", name: "X", state: "ready", detail: "Older history restoring in the background")]
+    static let networks = [NetworkStatus(id: "telegram", name: "Telegram", state: "ready", detail: "Live messages connected", accountId: "demo-telegram"), NetworkStatus(id: "whatsapp", name: "WhatsApp", state: "ready", detail: "Live messages connected", accountId: "demo-whatsapp"), NetworkStatus(id: "x", name: "X", state: "ready", detail: "Older history restoring in the background", accountId: "demo-x")]
 }

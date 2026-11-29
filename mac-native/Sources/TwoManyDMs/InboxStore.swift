@@ -24,6 +24,8 @@ import CryptoKit
     @Published private var sendErrors: [String: String] = [:]
     private var attempts: [String: NativeSendAttempt] = [:]
     @Published var networks: [NetworkStatus] = []
+    @Published var resyncing = Set<String>()
+    @Published var resyncFeedback: [String: String] = [:]
     @Published var drafts: [String: String] = [:]
     @Published var draftMentions: [String: [NativeMentionChoice]] = [:]
     @Published var attachments: [String: URL] = [:]
@@ -329,7 +331,7 @@ import CryptoKit
         conversations = []; messages = []; selectedID = nil; drafts = [:]; attachments = [:]; replies = [:]; loading = true
         chatCache = NativeChatCache()
         draftMentions = [:]
-        attempts = [:]; uncertainSends = []; sendErrors = [:]; networks = []; searchHits = []
+        attempts = [:]; uncertainSends = []; sendErrors = [:]; networks = []; searchHits = []; resyncing = []; resyncFeedback = [:]
         search = ""; filter = .all; platform = "all"; chatError = nil; error = nil; online = false
         focusedMessageID = nil; hasMore = false; loadingChat = false
         loadDrafts(); start()
@@ -338,17 +340,35 @@ import CryptoKit
         let query = selectedID.map { [URLQueryItem(name: "conversation", value: $0)] } ?? []
         NSWorkspace.shared.open(api.url("", query: query))
     }
-    private func readNetworks(_ data: Data) {
-        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any], let platforms = root["platforms"] as? [String: Any] else { return }
-        let next: [NetworkStatus] = ["telegram", "whatsapp", "x", "discord", "gmail"].compactMap { platform -> NetworkStatus? in
-            guard let value = platforms[platform] as? [String: Any], let state = value["state"] as? String else { return nil }
-            let sync = value["sync"] as? [String: Any]
-            let retry = (sync?["retryAt"] as? Double).map { Date(timeIntervalSince1970: $0 / 1000) > Date() } ?? false
-            let queued = sync?["pendingChats"] as? Int ?? 0
-            let detail = retry ? "Waiting for platform retry" : queued > 0 ? "\(queued) chats restoring older history" : (value["detail"] as? String ?? "")
-            return NetworkStatus(id: platform, name: platform == "x" ? "X" : platform == "whatsapp" ? "WhatsApp" : platform.capitalized, state: state, detail: detail)
+    func resync(_ network: NetworkStatus) async {
+        guard let accountId = network.accountId, !resyncing.contains(accountId) else { return }
+        let service = api
+        resyncing.insert(accountId); resyncFeedback[accountId] = nil
+        defer { if service === api { resyncing.remove(accountId) } }
+        do {
+            if demo {
+                try await Task.sleep(nanoseconds: 600_000_000)
+                resyncFeedback[accountId] = "Connection refreshed. Older history continues in the background."
+                return
+            }
+            let path = "api/accounts/\(accountId)/resync"
+            var result: ConnectorResyncResult = try await service.post(path)
+            let deadline = Date().addingTimeInterval(100)
+            while service === api {
+                guard let progress = result.resync, progress.accountId == accountId else { throw ClientError.response("Could not confirm this connection’s progress. Try resync again to check it.") }
+                resyncFeedback[accountId] = progress.message
+                if !progress.busy || Date() >= deadline { break }
+                try await Task.sleep(nanoseconds: 2_000_000_000)
+                guard service === api else { return }
+                result = try await service.get(path)
+            }
+            if service === api, let data = try? await service.data("api/connections") { readNetworks(data) }
+        } catch {
+            if service === api { resyncFeedback[accountId] = error.localizedDescription }
         }
-        if networks != next { networks = next }
+    }
+    private func readNetworks(_ data: Data) {
+        if let next = networkStatuses(from: data), networks != next { networks = next }
     }
     private var draftURL: URL {
         let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("2ManyDMs")

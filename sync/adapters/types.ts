@@ -197,6 +197,8 @@ export interface Adapter {
   // Called after an operation deadline. It must recover the transport without
   // retrying the message itself, because delivery may already have happened.
   recover?(): Promise<void>;
+  // Manually refresh this account, keeping its saved session and history.
+  resync?(): Promise<void>;
   // Refresh an unlinked account's QR without logging out or deleting sessions.
   refreshQr?(): Promise<void>;
   // Marks a chat as read on the platform (when the user opens it in the inbox).

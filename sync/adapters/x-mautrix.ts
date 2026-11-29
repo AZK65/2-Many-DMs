@@ -161,6 +161,13 @@ export class XMautrixAdapter implements Adapter {
     this.mediaQueue.delete(id); this.mediaRunning++;
     void task().catch(() => {}).finally(() => { this.mediaRunning--; this.drainMedia(); });
   }
+  async resync() {
+    if (this.stopped || this.state !== "ready" || this.unlockState.state !== "unlocked") throw new Error("Unlock X chats before resyncing");
+    const deadline = Date.now() + 30_000;
+    while (this.inboxBusy && !this.stopped && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 100));
+    if (this.stopped || this.inboxBusy || Date.now() < this.retryAt) throw new Error("X is busy or waiting for the platform");
+    await this.refreshInbox();
+  }
   private async refreshInbox() {
     if (this.inboxBusy || this.stopped || Date.now() < this.retryAt) return;
     this.inboxBusy = true;

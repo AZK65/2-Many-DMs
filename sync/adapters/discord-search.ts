@@ -54,6 +54,14 @@ export class DiscordSearchAdapter implements Adapter {
       sync: { lastCheckedAt: this.lastCheckedAt, lastMessageAt: this.lastMessageAt, pendingChats: new Set(this.jobs.map(j => j.chatId)).size,
         blockedChats: blocked.length, retryAt: this.retryAt, chats: blocked.map(([externalId, p]) => ({ externalId, state: "blocked", retryAt: p.blockedUntil })) } };
   }
+  async resync(): Promise<void> {
+    if (this.stopped || this.fatal) throw new Error("Reconnect Discord search in connection settings");
+    if (!this.socket || this.socket.readyState === WebSocket.CLOSED) {
+      if (this.reconnect) clearTimeout(this.reconnect);
+      this.openGateway();
+    }
+    await this.refreshChats();
+  }
   async send(): Promise<SentMessage> { throw new Error("Discord search is read-only. Reply in Discord."); }
   matchesSession(raw: string | null) {
     try { const other = JSON.parse(raw || "{}"); return other.token === this.session.token && other.userId === this.session.userId; } catch { return false; }
