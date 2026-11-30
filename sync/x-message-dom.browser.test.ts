@@ -66,3 +66,33 @@ test("real X text-wrapper structure excludes both timestamp copies without trimm
     assert.deepEqual(post.attachments, [], 'link-card artwork is not a message attachment');
   } finally { await browser.close(); }
 });
+
+
+test("group author labels belong to the exact message, including consecutive bubbles and captions", async () => {
+  const browser = await puppeteer.launch({ channel: "chrome", headless: true });
+  try {
+    const page = await browser.newPage();
+    await page.setContent(`<div data-testid="dm-message-list" style="width:800px">
+      <div data-testid="message-11111111-1111-4111-8111-111111111111">
+        <span hidden id="first-sender">Alex</span><a href="https://x.com/alex_test"><img alt="user avatar"></a>
+        <div data-side="start" role="article" aria-labelledby="first-sender first-time">
+          <div data-testid="message-text-11111111-1111-4111-8111-111111111111"><span dir="auto">Project update</span></div>
+        </div>
+      </div>
+      <div data-testid="message-22222222-2222-4222-8222-222222222222">
+        <span hidden id="second-sender">Blair</span>
+        <div data-side="start" role="article" aria-labelledby="second-sender second-time">
+          <div data-testid="message-text-22222222-2222-4222-8222-222222222222"><span dir="auto">Reply to <a href="https://x.com/alex_test">Alex</a></span></div>
+        </div>
+      </div>
+      <button data-testid="message-text-toggle">Show more</button>
+    </div>`);
+    const rows = await page.evaluate(readXMessageDom);
+    assert.equal(rows.length, 2, "expansion controls are not messages");
+    assert.equal(rows[0].sender?.name, "Alex");
+    assert.equal(rows[0].sender?.handle, "alex_test");
+    assert.equal(rows[1].sender?.name, "Blair");
+    assert.equal(rows[1].sender?.externalKey, "x:message-author:22222222-2222-4222-8222-222222222222");
+    assert.equal(rows[1].sender?.handle, undefined, "a mentioned profile is not the author");
+  } finally { await browser.close(); }
+});

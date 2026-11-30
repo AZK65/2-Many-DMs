@@ -1,7 +1,7 @@
 import { PrismaClient } from "@prisma/client";
 import type { InboundMessage, InboundReaction } from "./adapters/types";
 import { isPlaceholderIdentity, type WhatsAppIdentity } from "./whatsapp-identity";
-import { isNativeXMessageKey, normalizeXMessageText, richerXMessageText, xPreviewMatchesText } from "./x-message-text";
+import { isXTypingPreview, isNativeXMessageKey, normalizeXMessageText, richerXMessageText, xPreviewMatchesText } from "./x-message-text";
 import { telegramPlaceholderRepair } from "./telegram-message-content";
 
 const X_MEDIA_PREVIEWS: Record<string, string[]> = {
@@ -65,6 +65,7 @@ async function persistReadNow(
 // Idempotent: messages are deduped by their platform-unique externalKey, so
 // re-running backfill or receiving our own echoed sends won't create duplicates.
 async function persistInboundNow(m: InboundMessage): Promise<string | null> {
+  if (m.platform === "x" && m.messageExternalId.startsWith("x:preview:") && isXTypingPreview(m.body)) return null;
   const contact = await prisma.contact.upsert({
     where: { externalKey: m.contact.externalKey },
     create: {
@@ -94,11 +95,11 @@ async function persistInboundNow(m: InboundMessage): Promise<string | null> {
       where: { externalKey: m.sender.externalKey },
       create: {
         name: resolvedSenderName,
-        handle: resolvedSenderName,
+        handle: m.sender.handle || resolvedSenderName,
         externalKey: m.sender.externalKey,
         avatarUrl: m.sender.avatarUrl,
       },
-      update: m.sender.avatarUrl ? { avatarUrl: m.sender.avatarUrl } : {},
+      update: { ...(m.sender.avatarUrl ? { avatarUrl: m.sender.avatarUrl } : {}), ...(m.sender.handle ? { handle: m.sender.handle } : {}) },
     });
     // A platform lookup can briefly fail while its entity cache is warming and
     // create a placeholder. Upgrade that placeholder once a later message (or
@@ -345,8 +346,11 @@ async function persistInboundNow(m: InboundMessage): Promise<string | null> {
       patch.translationSourceLanguage = null;
       patch.translationTargetLanguage = null;
     }
-    if (senderContactId && !existing.senderContactId)
-      patch.senderContactId = senderContactId;
+    if (senderContactId && !existing.senderContactId) patch.senderContactId = senderContactId;
+    else if (senderContactId && m.platform === "x" && m.sender?.externalKey.startsWith("x:user:") && existing.senderContactId) {
+      const priorSender = await prisma.contact.findUnique({ where: { id: existing.senderContactId }, select: { externalKey: true } });
+      if (/^x:(?:message-author|handle):/.test(priorSender?.externalKey || "")) patch.senderContactId = senderContactId;
+    }
     if (m.replyToExternalKey && !existing.replyToExternalKey)
       patch.replyToExternalKey = m.replyToExternalKey;
     if (replyPreview && !existing.replyPreview)
@@ -371,7 +375,7 @@ async function persistInboundNow(m: InboundMessage): Promise<string | null> {
       const latest = await prisma.message.findFirst({
         where: { conversationId: conversation.id },
         orderBy: { createdAt: "desc" },
-        select: { id: true, externalKey: true, deliveryStatus: true, direction: true, body: true, createdAt: true, mediaType: true },
+        select: { id: true, externalKey: true, deliveryStatus: true, direction: true, body: true, createdAt: true, mediaType: true, senderContactId: true, senderContact: { select: { name: true, handle: true } } },
       });
       // After a native edit/delete, X can keep emitting the old inbox snippet.
       // It has no native ID, so it cannot resurrect text we intentionally changed.
@@ -382,7 +386,8 @@ async function persistInboundNow(m: InboundMessage): Promise<string | null> {
             OR: [{ editedAt: { not: null } }, { deletedAt: { not: null } }, { mutationState: { not: null } }] }, select: { id: true } })) return null;
       if (
         latest?.direction === m.direction &&
-        (xPreviewMatchesText(m.body, latest.body) || Boolean(latest.mediaType && X_MEDIA_PREVIEWS[latest.mediaType]?.includes(m.body.trim()))) &&
+        (!senderContactId || !latest.senderContactId || senderContactId === latest.senderContactId) &&
+        (xPreviewMatchesText(m.body, latest.body, [latest.senderContact?.name, latest.senderContact?.handle]) || Boolean(latest.mediaType && X_MEDIA_PREVIEWS[latest.mediaType]?.includes(m.body.trim()))) &&
         // Generic attachment labels cannot identify two different photos.
         ((!latest.mediaType && !Object.values(X_MEDIA_PREVIEWS).some(labels => labels.includes(m.body.trim()))) ||
           m.timestampVerified === false || Math.abs(latest.createdAt.getTime() - m.timestamp.getTime()) <= 130_000)
@@ -419,12 +424,13 @@ async function persistInboundNow(m: InboundMessage): Promise<string | null> {
         const anchor = await prisma.message.findFirst({
           where: { conversationId: conversation.id, direction: m.direction },
           orderBy: { createdAt: "desc" },
-          select: { externalKey: true, body: true, createdAt: true, mediaType: true },
+          select: { externalKey: true, body: true, createdAt: true, mediaType: true, senderContactId: true, senderContact: { select: { name: true, handle: true } } },
         });
         if (anchor && isNativeXMessageKey(anchor.externalKey) && !anchor.mediaType &&
           !Object.values(X_MEDIA_PREVIEWS).some(labels => labels.includes(m.body.trim())) &&
           anchor.createdAt.getTime() <= m.timestamp.getTime() + 130_000 &&
-          xPreviewMatchesText(m.body, anchor.body)) {
+          (!senderContactId || !anchor.senderContactId || senderContactId === anchor.senderContactId) &&
+          xPreviewMatchesText(m.body, anchor.body, [anchor.senderContact?.name, anchor.senderContact?.handle])) {
           return null;
         }
       }
@@ -441,7 +447,8 @@ async function persistInboundNow(m: InboundMessage): Promise<string | null> {
         },
         orderBy: { createdAt: "desc" },
       });
-      const matches = candidates.filter(candidate => xPreviewMatchesText(candidate.body, m.body) || Boolean(m.media && X_MEDIA_PREVIEWS[m.media.type]?.includes(candidate.body.trim())));
+      const matches = candidates.filter(candidate => (!senderContactId || !candidate.senderContactId || senderContactId === candidate.senderContactId) &&
+        (xPreviewMatchesText(candidate.body, m.body, [m.sender?.name, m.sender?.handle]) || Boolean(m.media && X_MEDIA_PREVIEWS[m.media.type]?.includes(candidate.body.trim()))));
       // Never silently combine repeated/ambiguous previews. Native IDs remain
       // distinct; only one unambiguous nearby preview is promoted in place.
       const preview = matches.length === 1 ? matches[0] : undefined;

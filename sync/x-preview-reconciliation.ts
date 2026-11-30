@@ -134,22 +134,24 @@ export async function reconcileXPreviewCopies(db: PrismaClient, accountId: strin
   const conversation = await db.conversation.findFirst({ where: { accountId, platform: "x", externalId: chatExternalId }, select: { id: true } });
   if (!conversation) return 0;
   return db.$transaction(async tx => {
-    const natives = await tx.message.findMany({ where: { conversationId: conversation.id, externalKey: { in: keys } } });
+    const natives = await tx.message.findMany({ where: { conversationId: conversation.id, externalKey: { in: keys } }, include: { senderContact: { select: { name: true, handle: true } } } });
     if (!natives.length) return 0;
     const previews = await tx.message.findMany({ where: {
       conversationId: conversation.id, externalKey: { startsWith: "x:preview:" }, id: { not: { startsWith: "client_" } },
-      mediaType: null, pinnedAt: null, originalBody: null, translatedBody: null,
+      mediaType: null, pinnedAt: null, originalBody: null, translatedBody: null, editedAt: null, deletedAt: null, mutationState: null,
       reactions: { none: {} }, emailCaptures: { none: {} }, keywordAlertHits: { none: {} },
       createdAt: { gte: new Date(Math.min(...natives.map(m => m.createdAt.getTime())) - 130000), lte: new Date(Math.max(...natives.map(m => m.createdAt.getTime())) + 130000) },
     } });
     const duplicates = [];
     for (const preview of previews) {
-      const matches = natives.filter(native => !native.mediaType && native.direction === preview.direction && xPreviewMatchesText(preview.body, native.body));
+      const matches = natives.filter(native => (!native.mediaType || native.body.trim().length >= 24) && native.direction === preview.direction &&
+        (!preview.senderContactId || !native.senderContactId || preview.senderContactId === native.senderContactId) &&
+        xPreviewMatchesText(preview.body, native.body, [native.senderContact?.name, native.senderContact?.handle]));
       if (matches.length !== 1 || !preview.body.trim()) continue;
       const native = matches[0];
       if (normalizeXMessageText(preview.body) !== normalizeXMessageText(native.body)) {
-        const candidates = await tx.message.findMany({ where: { conversationId: conversation.id, direction: preview.direction, mediaType: null }, select: { externalKey: true, body: true } });
-        if (candidates.filter(row => nativeXKey.test(row.externalKey || "") && xPreviewMatchesText(preview.body, row.body)).length !== 1) continue;
+        const candidates = await tx.message.findMany({ where: { conversationId: conversation.id, direction: preview.direction }, select: { externalKey: true, body: true, senderContact: { select: { name: true, handle: true } } } });
+        if (candidates.filter(row => nativeXKey.test(row.externalKey || "") && xPreviewMatchesText(preview.body, row.body, [row.senderContact?.name, row.senderContact?.handle])).length !== 1) continue;
       }
       const drift = preview.createdAt.getTime() - native.createdAt.getTime();
       // A complete, freshly read interval can prove that a request preview's

@@ -184,7 +184,11 @@ func normalizedXText(_ text: String) -> String {
     text.replacingOccurrences(of: "\\bhttps?://(?=[a-z0-9.-]+\\.[a-z]{2,}\\b)", with: "", options: [.regularExpression, .caseInsensitive])
         .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines)
 }
-func previewMatches(_ preview: String, _ full: String) -> Bool {
+func previewMatches(_ preview: String, _ full: String, senderNames: [String?] = []) -> Bool {
+    if senderNames.compactMap({ $0 }).filter({ !$0.isEmpty }).contains(where: { name in
+        let prefix = "\(name): "
+        return previewMatches(preview, prefix + full) || (preview.hasPrefix(prefix) && previewMatches(String(preview.dropFirst(prefix.count)), full))
+    }) { return true }
     let short = normalizedXText(preview), complete = normalizedXText(full)
     if short == complete { return true }
     let prefix = short.replacingOccurrences(of: "(?:…|\\.{3})$", with: "", options: .regularExpression).trimmingCharacters(in: .whitespaces)
@@ -194,6 +198,9 @@ func previewMatches(_ preview: String, _ full: String) -> Bool {
         normalizedXText(String(text.unicodeScalars.prefix(200))) == short || normalizedXText(String(decoding: text.utf16.prefix(200), as: UTF16.self)) == short
     }
 }
+func typingPreview(_ body: String) -> Bool {
+    body.trimmingCharacters(in: .whitespacesAndNewlines).range(of: "^(?:[^\\n:]{1,100}\\n)?(?:(?:[^\\n:]{1,100} )?is )?(?:typing|recording audio)\\s*[.…]*$", options: [.regularExpression, .caseInsensitive]) != nil
+}
 func projectMessages(_ raw: [Message], platform: String) -> [Message] {
     let rows = mergeMessages([], raw)
     guard platform == "x" else { return rows }
@@ -202,10 +209,11 @@ func projectMessages(_ raw: [Message], platform: String) -> [Message] {
     var previous: [String: Message] = [:]
     return rows.filter { message in
         if plain(message) {
+            if typingPreview(message.body) { return false }
             let sameDirection = natives.filter { $0.direction == message.direction }
-            let matches = sameDirection.filter { $0.mediaType == nil && $0.mediaUrl == nil && previewMatches(message.body, $0.body) }
+            let matches = sameDirection.filter { (($0.mediaType == nil && $0.mediaUrl == nil) || $0.body.trimmingCharacters(in: .whitespacesAndNewlines).count >= 24) && (message.senderContactId == nil || $0.senderContactId == nil || message.senderContactId == $0.senderContactId) && previewMatches(message.body, $0.body, senderNames: [$0.senderName, $0.senderHandle]) }
             let anchor = sameDirection.last { $0.date <= message.date } ?? sameDirection.first { $0.date <= message.date.addingTimeInterval(130) }
-            if Set(matches.map { normalizedXText($0.body) }).count == 1, let anchor, matches.contains(where: { $0.id == anchor.id }) { return false }
+            if Set(matches.map { "\($0.senderIdentity ?? ""):\(normalizedXText($0.body))" }).count == 1, let anchor, matches.contains(where: { $0.id == anchor.id }) { return false }
             if let prior = previous[message.direction], plain(prior), normalizedXText(prior.body) == normalizedXText(message.body) { return false }
         }
         previous[message.direction] = message

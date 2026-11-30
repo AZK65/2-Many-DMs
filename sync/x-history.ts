@@ -1,4 +1,4 @@
-import { richerXMessageText, xPreviewMatchesText } from "./x-message-text";
+import { isXTypingPreview, richerXMessageText, xPreviewMatchesText } from "./x-message-text";
 import { xPostUrlFromText } from "../src/lib/x-post-preview";
 
 // Never substitute import time for a message's sent time. UUIDv4 XChat IDs
@@ -67,7 +67,7 @@ export function parseXDate(raw: string | undefined, now = Date.now(), day?: stri
   return null;
 }
 
-export type XHistoryMessage = { id: string; text: string; direction: "in" | "out"; timestamp?: number | null; minutePrecision?: boolean; attachments?: Array<{ url: string | null; type?: string }> };
+export type XHistoryMessage = { sender?: { name: string; handle?: string }; id: string; text: string; direction: "in" | "out"; timestamp?: number | null; minutePrecision?: boolean; attachments?: Array<{ url: string | null; type?: string }> };
 
 // Unlike a bare timeline time, the native Message info sheet omits the date
 // only for today's messages. Older messages explicitly say e.g. Oct 15 at 3:30 PM.
@@ -116,7 +116,7 @@ export function xHistoryMatchesPreview(
   messages: XHistoryMessage[],
   preview?: XLatestPreview
 ): boolean {
-  if (!preview?.preview) return true;
+  if (!preview?.preview || isXTypingPreview(preview.preview)) return true;
   const normalize = (value: string) => value.normalize("NFKC").replace(/[\u200b-\u200f\ufeff]/g, "").replace(/\s+/g, " ").trim();
   const body = normalize(preview.preview);
   const unit = preview.timeLabel?.match(/^\d+\s*([hdw])$/i)?.[1]?.toLowerCase();
@@ -124,7 +124,7 @@ export function xHistoryMatchesPreview(
   return messages.some(message => {
     if (message.direction !== preview.direction) return false;
     if (preview.timestamp && (!message.timestamp || Math.abs(message.timestamp - preview.timestamp) > tolerance)) return false;
-    if (xPreviewMatchesText(preview.preview, message.text) || xPreviewMatchesText(body, normalize(message.text))) return true;
+    if (xPreviewMatchesText(preview.preview, message.text, [message.sender?.name, message.sender?.handle]) || xPreviewMatchesText(body, normalize(message.text), [message.sender?.name, message.sender?.handle])) return true;
     if (/^(?:sent|shared) (?:a )?post$/i.test(body) && xPostUrlFromText(message.text)) return true;
     const mediaPreview = xMediaPreviewExpectation(body);
     return Boolean(mediaPreview && (message.attachments?.filter(media => media.type === mediaPreview.type).length || 0) >= mediaPreview.count);

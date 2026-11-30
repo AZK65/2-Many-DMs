@@ -25,7 +25,7 @@ import { downloadNativeXFile, downloadNativeXVoice, readNativeXMessageTime } fro
 import { coalesceXPreviewRuns, reconcileXPreviewCopies, reconcileXVerifiedSnapshot, reconcileXAccountPreviews, xSnapshotProofs } from "../x-preview-reconciliation";
 import { MAX_BYTES, extFromMime, saveMedia } from "../media";
 import { waitForXSendConfirmation, type XSendConfirmation } from "../x-send-confirmation";
-import { normalizeXMessageText } from "../x-message-text";
+import { isXTypingPreview, normalizeXMessageText } from "../x-message-text";
 import { mutateXMessage } from "../x-message-mutations";
 import { isNativeXMutationKey, MessageMutationRejected, type MessageMutationAction } from "../../src/lib/message-mutations";
 import type {
@@ -87,6 +87,7 @@ interface ScrapedConversation {
   timeLabel?: string;
 }
 interface ScrapedMessage {
+  sender?: InboundMessage["sender"];
   id: string;
   direction: "in" | "out";
   text: string;
@@ -1018,7 +1019,7 @@ export class XAdapter implements Adapter {
           direction: message.direction, body: index ? "" : message.text, media,
           inboxCategory: source.inboxCategory, historical: true,
           timestamp: new Date(timestamp), timestampVerified: Boolean(message.timestamp),
-          isGroup: source.isGroup,
+          isGroup: source.isGroup, sender: source.isGroup ? message.sender : undefined,
           contact: { externalKey: `x:${chatExternalId}`, name: source.name, handle: source.handle },
         });
       }
@@ -1035,6 +1036,7 @@ export class XAdapter implements Adapter {
     // Discovery and live reads can overlap. Serialize checkpoints so one
     // pushed preview is saved once, and failed writes remain retryable.
     const write = this.previewWrites.then(async () => {
+      if (isXTypingPreview(conv.preview)) return false;
       const key = `${conv.inboxCategory}:${conv.id}`;
       const previewKey = previewSignature(conv);
       if (!current() || this.conversationPreviews.get(key) === previewKey) return false;
@@ -1523,6 +1525,7 @@ export class XAdapter implements Adapter {
   }
 
   private enqueueAutomaticRepair(conversation: ScrapedConversation, dailyAudit = false): void {
+    if (isXTypingPreview(conversation.preview)) return;
     const key = `${conversation.inboxCategory}:${conversation.id}`;
     const previewKey = previewSignature(conversation);
     if (this.repairedPreviews.get(key) === previewKey && !dailyAudit && Date.now() - (this.lastRepairAt.get(key) || 0) < 24 * 60 * 60_000) return;

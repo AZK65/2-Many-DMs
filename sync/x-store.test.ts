@@ -311,6 +311,32 @@ test("X history repairs dates without unread inflation, duplicates, or changing 
       if (previousDataDir === undefined) delete process.env.DATA_DIR;
       else process.env.DATA_DIR = previousDataDir;
     }
+
+    const group: InboundMessage = { ...message, chatExternalId: "g-fixture", isGroup: true,
+      contact: { externalKey: "x:g-fixture", name: "Example group", handle: "Example group" },
+      messageExternalId: "x:11111111-2222-4333-8444-555555555555", body: "A detailed group update. ".repeat(20),
+      sender: { externalKey: "x:user:200", name: "Alex", handle: "alex" }, timestamp: today };
+    await persistInbound(group);
+    const nativeGroup = await prisma.message.findUniqueOrThrow({ where: { externalKey: group.messageExternalId } });
+    assert.ok(nativeGroup.senderContactId);
+    await persistInbound({ ...group, sender: undefined, messageExternalId: "x:preview:group-after", body: `Alex: ${group.body}`.slice(0, 200) });
+    assert.equal(await prisma.message.count({ where: { externalKey: "x:preview:group-after" } }), 0);
+    await persistInbound({ ...group, sender: undefined, messageExternalId: "x:preview:typing", body: "Alex\nis typing …" });
+    assert.equal(await prisma.message.count({ where: { externalKey: "x:preview:typing" } }), 0);
+    await persistInbound({ ...group, sender: undefined, messageExternalId: "x:preview:other-member", body: `Blair: ${group.body}`.slice(0, 200) });
+    assert.equal(await prisma.message.count({ where: { externalKey: "x:preview:other-member" } }), 1);
+    const before = await prisma.message.create({ data: { conversationId: nativeGroup.conversationId, direction: "in", externalKey: "x:preview:old-group", body: `Alex: ${group.body}`.slice(0, 200), createdAt: today } });
+    const previousRepairDir = process.env.DATA_DIR;
+    process.env.DATA_DIR = directory;
+    try {
+      assert.equal(await reconcileXPreviewCopies(prisma, account.id, "g-fixture", [group.messageExternalId]), 1);
+      assert.equal(await prisma.message.count({ where: { id: before.id } }), 0);
+      assert.equal(await prisma.message.count({ where: { externalKey: "x:preview:other-member" } }), 1);
+    } finally { if (previousRepairDir === undefined) delete process.env.DATA_DIR; else process.env.DATA_DIR = previousRepairDir; }
+    await persistInbound({ ...group, messageExternalId: "x:preview:group-before", body: "Alex: Another exact update", timestamp: new Date(today.getTime() + 300_000) });
+    const promoted = await prisma.message.findUniqueOrThrow({ where: { externalKey: "x:preview:group-before" } });
+    await persistInbound({ ...group, messageExternalId: "x:22222222-2222-4333-8444-555555555555", body: "Another exact update", timestamp: new Date(today.getTime() + 300_000), historical: true });
+    assert.equal((await prisma.message.findUniqueOrThrow({ where: { id: promoted.id } })).externalKey, "x:22222222-2222-4333-8444-555555555555");
   } finally {
     await store?.prisma.$disconnect();
     if (previousUrl === undefined) delete process.env.DATABASE_URL;

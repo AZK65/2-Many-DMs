@@ -10,7 +10,12 @@ import { saveMedia, extFromMime } from "../media";
 type Job = { cursor: string; recent: boolean; retryAt?: number; attempts?: number; lastMessageAt?: number };
 type InboxResult = { cursor?: { cursor_id?: string; graph_snapshot_id?: string; pull_finished?: boolean }; maxSequence?: string; messageCursor?: { max_local_sequence_id?: string; pull_finished?: boolean } };
 type HistoryResult = { cursor: string; hasMore: boolean; count: number };
-type Conversation = { conversation_id: string; group_metadata?: { group_name?: string }; participants_results?: { rest_id?: string; result?: { rest_id?: string; core?: { name?: string; screen_name?: string } } }[] };
+type Participant = { rest_id?: string; result?: { rest_id?: string; core?: { name?: string; screen_name?: string }; avatar?: { image_url?: string } } };
+type Conversation = { conversation_id: string; group_metadata?: { group_name?: string }; participants_results?: Participant[]; group_members_results?: Participant[]; group_admins_results?: Participant[]; group_removed_users?: Participant[] };
+function members(conversation?: Conversation): Participant[] {
+  return [...(conversation?.participants_results || []), ...(conversation?.group_members_results || []),
+    ...(conversation?.group_admins_results || []), ...(conversation?.group_removed_users || [])];
+}
 
 export class XMautrixAdapter implements Adapter {
   platform = "x" as const;
@@ -21,6 +26,19 @@ export class XMautrixAdapter implements Adapter {
   private userId = "";
   private conversations = new Map<string, Conversation>();
   private jobs = new Map<string, Job>();
+  private conversationLoads = new Map<string, Promise<Conversation>>();
+  private metadataChecked = new Map<string, number>();
+  private async loadConversation(chat: string): Promise<Conversation> {
+    const pending = this.conversationLoads.get(chat);
+    if (pending) return pending;
+    const request = this.rpc.request<Conversation>("conversation", { conversation: xMautrixConversationId(chat) }, 8_000)
+      .then(value => {
+        if (xBrowserConversationId(value.conversation_id) !== chat) throw new Error("X conversation identity mismatch");
+        this.conversations.set(chat, value); return value;
+      }).finally(() => { this.conversationLoads.delete(chat); this.metadataChecked.set(chat, Date.now()); });
+    this.conversationLoads.set(chat, request);
+    return request;
+  }
   private completed = new Set<string>();
   private savedContacts = new Map<string, { name: string; handle: string; isGroup: boolean; inboxCategory: "general" | "spam" }>();
   private mediaQueue = new Map<string, () => Promise<void>>();
@@ -105,7 +123,7 @@ export class XMautrixAdapter implements Adapter {
       const conversation = event.conversation as Conversation;
       const id = xBrowserConversationId(conversation.conversation_id);
       if (!id) throw new Error("Missing conversation identity");
-      this.conversations.set(id, conversation);
+      this.conversations.set(id, { ...this.conversations.get(id), ...conversation });
       if (!this.jobs.has(id) && !this.completed.has(id)) this.jobs.set(id, { cursor: "", recent: true });
       this.scheduleHistory();
       return;
@@ -120,12 +138,23 @@ export class XMautrixAdapter implements Adapter {
     if (job) job.lastMessageAt = Math.max(job.lastMessageAt || 0, timestamp);
     let conversation = this.conversations.get(chat);
     const saved = this.savedContacts.get(chat);
-    if (!conversation && !saved) {
-      conversation = await this.rpc.request<Conversation>("conversation", { conversation: xMautrixConversationId(chat) }, 8_000);
-      this.conversations.set(chat, conversation);
+    const senderId = String(m.message_data?.sender_id || "");
+    const groupHint = Boolean(conversation?.group_metadata || saved?.isGroup || /^g/.test(chat));
+    const findSender = () => members(conversation).find(p => (p.rest_id || p.result?.rest_id) === senderId)?.result;
+    // A saved group name is not a participant roster. Fetch missing metadata
+    // once per chat, coalescing concurrent messages and pacing unavailable users.
+    if ((!conversation && !saved && !groupHint) || (groupHint && !findSender()?.core &&
+        Date.now() - (this.metadataChecked.get(chat) || 0) >= 60_000)) {
+      try { conversation = await this.loadConversation(chat); }
+      catch (error) { if (!saved && !groupHint) throw error; }
     }
-    const peer = conversation?.participants_results?.find(p => (p.rest_id || p.result?.rest_id) !== this.userId)?.result;
+    const peer = members(conversation).find(p => (p.rest_id || p.result?.rest_id) !== this.userId)?.result;
     const isGroup = Boolean(conversation?.group_metadata || saved?.isGroup || /^g/.test(chat));
+    const author = findSender();
+    const sender = isGroup && /^\d+$/.test(senderId) ? {
+      externalKey: `x:user:${senderId}`, name: author?.core?.name || author?.core?.screen_name || "Member",
+      handle: author?.core?.screen_name, avatarUrl: author?.avatar?.image_url,
+    } : undefined;
     const name = saved?.name || conversation?.group_metadata?.group_name || peer?.core?.name || peer?.core?.screen_name || "X user";
     const attachment = event.attachments?.[0] || m.message_data?.attachment;
     const info = attachment?.photo || attachment?.video || attachment?.animated_gif || attachment?.file || attachment?.media;
@@ -133,7 +162,7 @@ export class XMautrixAdapter implements Adapter {
     const message: InboundMessage = { platform: "x", chatExternalId: chat, messageExternalId: `x:${id}`,
       direction: m.message_data?.sender_id === this.userId ? "out" : "in", body: m.message_data?.text || "",
       timestamp: new Date(timestamp), timestampVerified: true, historical: event.historical === true,
-      inboxCategory: m.trusted === undefined ? saved?.inboxCategory : m.trusted === false ? "spam" : "general", isGroup,
+      inboxCategory: m.trusted === undefined ? saved?.inboxCategory : m.trusted === false ? "spam" : "general", isGroup, sender,
       contact: { externalKey: `x:${chat}`, name, handle: saved?.handle || peer?.core?.screen_name || name },
       ...(info ? { media: { type: mediaType, url: null, name: info.filename, isGif: Boolean(attachment?.animated_gif) } } : {}),
       ...(m.message_data?.reply_data?.id ? { replyToExternalKey: `x:${m.message_data.reply_data.id}`, replyPreview: m.message_data.reply_data.text } : {}),

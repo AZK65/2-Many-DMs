@@ -42,6 +42,7 @@ export interface InboundMessage {
   sender?: {
     externalKey: string;
     name: string;
+    handle?: string;
     avatarUrl?: string;
   };
   // People tagged in a group message may not have spoken yet. Saving their

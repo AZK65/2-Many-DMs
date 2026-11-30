@@ -14,7 +14,16 @@ export function normalizeXMessageText(text: string): string {
 // arbitrary prefixes. Older captures count UTF-16 units; X counts code points.
 // Callers must also verify direction, time and a unique candidate. A bare
 // prefix ("yes" vs "yes please") is never enough to combine messages.
-export function xPreviewMatchesText(preview: string, full: string): boolean {
+export function xPreviewMatchesText(preview: string, full: string, senderNames: readonly (string | null | undefined)[] = []): boolean {
+  // X versions cap either the body or the complete sender-prefixed preview.
+  // Strip only a verified author prefix, retaining the exact 200-character
+  // boundary in both cases. Another member can send identical text.
+  if (senderNames.some(name => {
+    if (!name?.trim()) return false;
+    const prefix = `${name.trim()}: `;
+    return xPreviewMatchesText(preview, prefix + full) ||
+      (preview.startsWith(prefix) && xPreviewMatchesText(preview.slice(prefix.length), full));
+  })) return true;
   const short = normalizeXMessageText(preview);
   const complete = normalizeXMessageText(full);
   if (short === complete) return true;
@@ -40,4 +49,9 @@ export function richerXMessageText(previous: string, incoming: string): string {
   const before = normalizeXMessageText(previous);
   const after = normalizeXMessageText(incoming);
   return after.length > before.length && (after.startsWith(before) || xPreviewMatchesText(previous, incoming)) ? incoming : previous;
+}
+
+// Only call this for generated inbox snapshots, never native message bodies.
+export function isXTypingPreview(body: string): boolean {
+  return /^(?:[^\n:]{1,100}\n)?(?:(?:[^\n:]{1,100} )?is )?(?:typing|recording audio)\s*[.…]*$/i.test(body.trim());
 }

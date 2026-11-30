@@ -1,7 +1,7 @@
 import type { MessageDTO } from "./types";
 import { mergeDelivery } from "./message-delivery";
 import { mergeMediaUpdates } from "./message-media";
-import { isNativeXMessageKey, normalizeXMessageText, xPreviewMatchesText } from "./x-message-text";
+import { isXTypingPreview, isNativeXMessageKey, normalizeXMessageText, xPreviewMatchesText } from "./x-message-text";
 import { findSupersedingSentMessage } from "./message-retry";
 
 function timestamp(message: MessageDTO): number {
@@ -69,10 +69,13 @@ export function projectMessageTimeline(raw: MessageDTO[], platform: string): {
       continue;
     }
     if (plainPreview(message)) {
+      if (isXTypingPreview(message.body)) continue;
       const nativeMatches = natives.filter(native => native.direction === message.direction &&
-        !native.mediaType && !native.mediaUrl && xPreviewMatchesText(message.body, native.body));
+        (!native.mediaType && !native.mediaUrl || native.body.trim().length >= 24) &&
+        (!message.senderContactId || !native.senderContactId || message.senderContactId === native.senderContactId) &&
+        xPreviewMatchesText(message.body, native.body, [native.senderName, native.senderHandle]));
       // A clipped preview shared by DIFFERENT full messages is ambiguous.
-      const distinctBodies = new Set(nativeMatches.map(native => normalizeXMessageText(native.body)));
+      const distinctBodies = new Set(nativeMatches.map(native => `${native.senderContactId || native.senderExternalKey || native.senderName || ""}:${normalizeXMessageText(native.body)}`));
       const sameDirection = natives.filter(native => native.direction === message.direction);
       // Preview clocks are observations and may drift by hours. Still do not
       // jump over a different incoming message or suppress a genuinely future

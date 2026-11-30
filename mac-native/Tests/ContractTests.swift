@@ -39,6 +39,11 @@ final class FixtureProtocol: URLProtocol {
         check(projectMessages([original, preview], platform: "x").count == 1, "X inbox snapshot does not duplicate full message")
         check(projectMessages([original, repeated, preview], platform: "x").count == 2, "all distinct X native identities survive")
         check(projectMessages([original, preview], platform: "telegram").count == 2, "X presentation rules do not affect Telegram")
+        check(previewMatches("Alex: Project update", "Project update", senderNames: ["Alex"]), "group prefix uses verified author")
+        check(!previewMatches("Blair: Project update", "Project update", senderNames: ["Alex"]), "different authors stay separate")
+        let groupBody = "A multiline update.\n\n" + String(repeating: "More details follow. ", count: 20)
+        check(previewMatches("Alex: " + String(groupBody.prefix(200)), groupBody, senderNames: ["Alex"]), "body can be clipped before sender prefix")
+        check(typingPreview("Alex\nis typing …") && !typingPreview("Alex: is typing …"), "only status snapshots are typing")
         check(!previewMatches("yes", "yes please"), "short replies are never fuzzy duplicates")
         var edited = original; edited.editedAt = "2026-11-27T14:05:00Z"; edited.body = "updated"
         check(mergeMessages([edited], [original]).first?.body == "updated", "stale response preserves edit")

@@ -104,3 +104,12 @@ test("repair progress, dates, and deferred work survive a worker restart", () =>
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+
+test("group history completes from the exact author prefix and ignores transient typing snapshots", () => {
+  const text = "A detailed project update with enough text to exercise the clipped inbox preview. ".repeat(4);
+  const messages = [{ id: "native", direction: "in" as const, text, timestamp: 1_790_000_000_000, sender: { name: "Alex" } }];
+  assert.equal(xHistoryMatchesPreview(messages, { preview: `Alex: ${text}`.slice(0, 200), direction: "in", timestamp: 1_790_000_060_000 }), true);
+  assert.equal(xHistoryMatchesPreview(messages, { preview: `Blair: ${text}`.slice(0, 200), direction: "in" }), false);
+  assert.equal(xHistoryMatchesPreview(messages, { preview: "Alex\nis typing …", direction: "in" }), true);
+});

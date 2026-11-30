@@ -231,3 +231,39 @@ test("hybrid resync stays on its unlocked primary without launching the fallback
   assert.equal(refreshed, 1); assert.equal(browser, 0);
   await adapter.stop();
 });
+
+
+test("group messages keep their exact author, handle and avatar across roster sources", async t => {
+  const f = await fixture(t);
+  await f.emit({ event: "conversation", conversation: { conversation_id: "g500", group_metadata: { group_name: "Project" },
+    participants_results: [{ rest_id: "300", result: { core: { name: "Other Member" } } }],
+    group_members_results: [{ rest_id: "200", result: { core: { name: "Alex", screen_name: "alex" }, avatar: { image_url: "https://pbs.twimg.com/profile_images/synthetic.jpg" } } }] } });
+  await f.emit({ event: "message", nativeId: "group-native", historical: true, message: { conversation_id: "g500", time: "1790000000000", message_data: { sender_id: "200", text: "Project update" } } });
+  assert.equal(f.messages[0].contact.name, "Project");
+  assert.equal(f.messages[0].isGroup, true);
+  assert.deepEqual(f.messages[0].sender, { externalKey: "x:user:200", name: "Alex", handle: "alex", avatarUrl: "https://pbs.twimg.com/profile_images/synthetic.jpg" });
+  assert.equal(f.messages[0].historical, true);
+  assert.equal(f.calls.filter(c => c.method === "conversation").length, 0);
+});
+
+test("saved group metadata still loads its roster once for simultaneous messages", async t => {
+  const roster = deferred<any>();
+  const f = await fixture(t, async method => { assert.equal(method, "conversation"); return roster.promise; });
+  (f.adapter as any).savedContacts.set("g500", { name: "Saved Project", handle: "Project", isGroup: true });
+  const event = { event: "message", nativeId: "first", message: { conversation_id: "g500", time: "1790000000000", message_data: { sender_id: "200", text: "Update" } } };
+  const first = f.emit(event), second = f.emit({ ...event, nativeId: "second" });
+  roster.resolve({ conversation_id: "g500", group_members_results: [{ rest_id: "200", result: { core: { name: "Alex" } } }] });
+  await Promise.all([first, second]);
+  assert.equal(f.calls.filter(c => c.method === "conversation").length, 1);
+  assert.equal(f.messages.length, 2);
+  assert.ok(f.messages.every(m => m.sender?.name === "Alex" && m.contact.name === "Saved Project"));
+});
+
+test("unavailable members retain their native IDs without borrowing another member's name", async t => {
+  const f = await fixture(t, async () => { throw new Error("unavailable"); });
+  const event = { event: "message", nativeId: "first", message: { conversation_id: "g500", time: "1790000000000", message_data: { sender_id: "200", text: "Update" } } };
+  await f.emit(event); await f.emit({ ...event, nativeId: "second" });
+  assert.equal(f.calls.filter(c => c.method === "conversation").length, 1);
+  assert.equal(f.messages[0].sender?.externalKey, "x:user:200");
+  assert.equal(f.messages[0].sender?.name, "Member");
+});

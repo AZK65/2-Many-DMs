@@ -145,3 +145,38 @@ test("a successful manual retry replaces its earlier failed X bubble", () => {
   assert.equal(result.aliases.get(failed.id), sent.id);
   assert.equal(projectMessageTimeline([failed, sent], "telegram").messages.length, 2);
 });
+
+
+test("group prefixes and clipping match only the verified author, keeping other members separate", () => {
+  const full = { ...native, senderName: "Alex", senderContactId: "alex", senderHandle: "alex_test" };
+  const snapshot = { ...preview, body: `Alex: ${body}`.slice(0, 200), createdAt: new Date(at + 60_000).toISOString() };
+  assert.deepEqual(ids(project([snapshot, full]).messages), [full.id]);
+  assert.equal(project([snapshot, { ...full, senderName: "Blair", senderHandle: "blair" }]).messages.length, 2);
+  assert.equal(project([{ ...snapshot, senderContactId: "blair" }, full]).messages.length, 2);
+  const sameNameOtherMember = { ...full, id: "nativeOther", externalKey: "x:123456789012346", senderContactId: "otherAlex" };
+  assert.equal(project([snapshot, full, sameNameOtherMember]).messages.length, 3, "same display name is ambiguous");
+});
+
+test("typing status is hidden only for unannotated snapshots, never actual authored messages", () => {
+  const typing = { ...preview, body: "Alex\nis typing …" };
+  assert.equal(project([typing]).messages.length, 0);
+  assert.equal(project([{ ...typing, externalKey: native.externalKey }]).messages.length, 1);
+  assert.equal(project([{ ...typing, pinnedAt: native.createdAt }]).messages.length, 1);
+  assert.equal(project([{ ...typing, body: "Alex: is typing …" }]).messages.length, 1);
+});
+
+
+test("a group photo caption replaces its text snapshot while the photo remains visible", () => {
+  const full = { ...native, senderName: "Alex", mediaType: "image" as const, mediaUrl: "/media/synthetic.jpg" };
+  const snapshot = { ...preview, body: `Alex: ${body}`.slice(0, 200) };
+  assert.deepEqual(ids(project([snapshot, full]).messages), [full.id]);
+});
+
+
+test("X may clip a multiline body before adding the verified group author prefix", () => {
+  const text = "An update for the project.\n\n" + "More detail about the project follows here. ".repeat(8);
+  const full = { ...native, body: text, senderName: "Alex" };
+  const snapshot = { ...preview, body: `Alex: ${text.slice(0, 200)}`.replace(/\s+/g, " ").trim() };
+  assert.deepEqual(ids(project([snapshot, full]).messages), [full.id]);
+  assert.equal(project([{ ...snapshot, body: `Alex: ${text.slice(0, 190)}` }, full]).messages.length, 2);
+});

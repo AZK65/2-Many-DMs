@@ -13,6 +13,7 @@ export function readXMessageDom() {
   // Retain compatibility with the older text-only markup.
   for (const text of root.querySelectorAll<HTMLElement>('[data-testid^="message-text-"]')) {
     const id = text.getAttribute('data-testid')!.slice('message-text-'.length);
+    if (!/^(?:[a-f0-9]{8}-[a-f0-9-]{27}|\d{10,})$/i.test(id)) continue;
     if (bubbles.has(id)) continue;
     let bubble = text;
     for (let depth = 0; depth < 4 && bubble.parentElement && bubble.parentElement !== list; depth++) {
@@ -109,7 +110,25 @@ export function readXMessageDom() {
     const text = postUrl && /^(?:sent|shared) (?:a )?post$/i.test(authoredText)
       ? `${authoredText}\n${postUrl}`
       : authoredText || postUrl || '';
-    return { id, direction, text, dateHints, timeText, day, attachments };
+    // X explicitly labels each article/attachment with this row's author,
+    // even when consecutive bubbles omit the visible name/avatar. Never infer
+    // the sender from body text, mentions, or another row's profile link.
+    const authorLabel = bubble.querySelector<HTMLElement>('[id$="-sender"]');
+    const senderName = authorLabel?.textContent?.trim();
+    const profile = Array.from(bubble.querySelectorAll<HTMLAnchorElement>('a[href]')).find(a => a.querySelector('img[alt="user avatar"]'));
+    let senderHandle: string | undefined;
+    if (profile) {
+      try {
+        const url = new URL(profile.href, 'https://x.com');
+        if (/^(?:www\.)?(?:x\.com|twitter\.com)$/.test(url.hostname)) senderHandle = url.pathname.match(/^\/([a-zA-Z0-9_]{1,15})\/?$/)?.[1];
+      } catch {}
+    }
+    const sender = direction === 'in' && senderName ? {
+      externalKey: senderHandle ? `x:handle:${senderHandle.toLowerCase()}` : `x:message-author:${id}`,
+      name: senderName, handle: senderHandle,
+      avatarUrl: profile?.querySelector<HTMLImageElement>('img')?.src,
+    } : undefined;
+    return { id, direction, text, dateHints, timeText, day, attachments, sender };
   }).filter((row) => row.text || row.attachments.length);
 }
 
