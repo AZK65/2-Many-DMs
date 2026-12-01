@@ -200,6 +200,9 @@ export interface Adapter {
   recover?(): Promise<void>;
   // Manually refresh this account, keeping its saved session and history.
   resync?(): Promise<void>;
+  // A ready resync only reads the inbox; it never disconnects the transport.
+  // Opt in explicitly so other connectors retain exclusive recovery ownership.
+  readonly resyncKeepsConnection?: boolean;
   // Refresh an unlinked account's QR without logging out or deleting sessions.
   refreshQr?(): Promise<void>;
   // Marks a chat as read on the platform (when the user opens it in the inbox).

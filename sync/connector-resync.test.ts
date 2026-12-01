@@ -92,3 +92,36 @@ test("cooldown discovered during resync is attention, not a false success", asyn
   assert.equal(t.service.get("selected")?.phase, "attention");
   assert.equal(t.service.get("selected")?.busy, false);
 });
+
+test("an explicitly safe ready refresh allows sends while retaining single-operation ownership", async () => {
+  const t = setup();
+  Object.assign(t.selected, { resyncKeepsConnection: true, resync: () => t.pending.promise });
+  t.service.start("selected");
+  assert.equal(t.operations.snapshot(t.selected).operation, "refresh");
+  assert.equal(await t.operations.send(t.selected, async () => "sent"), "sent");
+  assert.equal(t.operations.canRecover(t.selected), false);
+  t.pending.resolve(); await settle();
+  assert.equal(t.service.get("selected")?.phase, "ready");
+});
+
+test("a resync that might reopen a disconnected transport still blocks sends", async () => {
+  for (const ready of [true, false]) {
+    const t = setup();
+    Object.assign(t.selected, { resyncKeepsConnection: !ready, resync: () => t.pending.promise });
+    t.status.state = ready ? "ready" : "disconnected";
+    t.service.start("selected");
+    await assert.rejects(t.operations.send(t.selected, async () => "sent"), /reconnecting/);
+    t.pending.resolve(); await settle();
+  }
+});
+
+test("resync errors explain network, authorization and disk failures without exposing raw details", async () => {
+  for (const [code, expected] of [["EHOSTUNREACH", /network or VPN/], ["AUTH_KEY_UNREGISTERED", /session is no longer valid/], ["ENOSPC", /disk space/]] as const) {
+    const t = setup();
+    t.service.start("selected");
+    t.pending.reject(Object.assign(new Error("private account detail"), { code })); await settle();
+    assert.equal(t.service.get("selected")?.phase, "error");
+    assert.match(t.service.get("selected")!.message, expected);
+    assert.ok(!t.service.get("selected")!.message.includes("private account detail"));
+  }
+});

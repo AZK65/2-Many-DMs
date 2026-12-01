@@ -2,6 +2,22 @@ import type { Adapter } from "./adapters/types";
 import type { ConnectorResyncStatus } from "../src/lib/connector-resync";
 import { ConnectorOperations } from "./connector-operations";
 
+function resyncFailure(error: unknown): string {
+  const failure = error as { code?: string; errorMessage?: string; message?: string } | null;
+  const reason = `${failure?.code || ""} ${failure?.errorMessage || ""} ${failure?.message || ""}`;
+  // Show actionable categories, never raw transport errors or account details.
+  if (/\b(?:EHOSTUNREACH|ENETUNREACH|ENETDOWN|ETIMEDOUT|ECONNREFUSED|ECONNRESET)\b/.test(reason)) {
+    return "The platform could not be reached. Check your network or VPN, then try resync again. Saved messages are kept.";
+  }
+  if (/AUTH_KEY_(?:DUPLICATED|UNREGISTERED|INVALID)|SESSION_(?:REVOKED|EXPIRED)/.test(reason)) {
+    return "This session is no longer valid. Open this account’s connection settings to reconnect. Saved messages are kept.";
+  }
+  if (/\b(?:ENOSPC|EDQUOT)\b/.test(reason)) {
+    return "There is not enough disk space to save synced messages. Free some space, then try resync again.";
+  }
+  return "Resync failed. Check this account’s connection settings and try again.";
+}
+
 export class ResyncError extends Error {
   constructor(message: string, readonly status = 409) { super(message); }
 }
@@ -56,10 +72,13 @@ export class ConnectorResync {
     if (current && this.now() - current.startedAt < 15_000) throw new ResyncError("This account was just refreshed. Wait a few seconds before resyncing again.");
     const job = { adapter, settled: false, status: { accountId, phase: "running" as ConnectorResyncStatus["phase"], busy: true, startedAt: this.now(), message: "Refreshing this connection… Saved messages remain available." } };
     this.jobs.set(accountId, job);
-    const operation = this.operations.runLifecycle(adapter, "recover", () => adapter.resync ? adapter.resync() : adapter.recover!());
-    void operation.then(() => { job.settled = true; this.get(accountId); }, () => {
+    // Only a ready soft refresh is safe alongside sends. A disconnected
+    // adapter may need to reopen its socket even when it implements resync.
+    const kind = adapter.resync && adapter.resyncKeepsConnection && live.state === "ready" ? "refresh" : "recover";
+    const operation = this.operations.runLifecycle(adapter, kind, () => adapter.resync ? adapter.resync() : adapter.recover!());
+    void operation.then(() => { job.settled = true; this.get(accountId); }, (error: unknown) => {
       job.settled = true;
-      Object.assign(job.status, { phase: "error", busy: false, message: "Resync failed. Check this account’s connection settings and try again." });
+      Object.assign(job.status, { phase: "error", busy: false, message: resyncFailure(error) });
     });
     return { ...job.status };
   }

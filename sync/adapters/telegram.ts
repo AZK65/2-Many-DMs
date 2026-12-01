@@ -12,6 +12,7 @@ import { RecentChatRefresh } from "../recent-chat-refresh";
 import { MediaRecoveryQueue } from "../media-recovery";
 import { reuseTelegramPrimarySender } from "../telegram-media-sender";
 import { TelegramMediaDownloader } from "../telegram-media-download";
+import { connectTelegramTransport, telegramNetworkError } from "../telegram-transport";
 import { telegramSpecialBody } from "../telegram-message-content";
 import { nativeMutationId } from "../../src/lib/message-mutations";
 import type {
@@ -151,6 +152,7 @@ type TelegramBuildOptions = {
 
 export class TelegramAdapter implements Adapter {
   platform = "telegram" as const;
+  readonly resyncKeepsConnection = true;
   private client: TelegramClient;
   private state: AdapterStatus["state"] = "starting";
   private detail?: string;
@@ -247,6 +249,9 @@ export class TelegramAdapter implements Adapter {
     }
     if (/AUTH_KEY_UNREGISTERED|AUTH_KEY_INVALID|SESSION_REVOKED|SESSION_EXPIRED|session expired/i.test(message)) {
       return "Session expired — reconnect Telegram";
+    }
+    if (telegramNetworkError(error)) {
+      return "Telegram cannot be reached. Check your network or VPN; automatic recovery will retry.";
     }
     return "Connection dropped";
   }
@@ -657,7 +662,7 @@ export class TelegramAdapter implements Adapter {
           if (this.stopped) throw new Error("Telegram connector is stopped");
           if (!this.onMessage) throw new Error("Telegram message sync has not been started");
           if (reconnect) await this.client.disconnect();
-          if (!this.client.connected) await this.client.connect();
+          if (!this.client.connected) await connectTelegramTransport(this.client);
           if (!this.client.connected) throw new Error("Telegram did not reconnect");
           const me: any = await this.client.getMe();
           if (!me?.id) throw new Error("Telegram session expired. Reconnect your account.");
@@ -693,6 +698,14 @@ export class TelegramAdapter implements Adapter {
 
   async recover(): Promise<void> {
     return this.connectAndInitialize(true);
+  }
+
+  async resync(): Promise<void> {
+    // A healthy connection already receives live updates. Refresh its inbox
+    // and checkpointed gaps without disconnecting it or reinstalling handlers.
+    await this.ensureReady();
+    await this.historySync?.run();
+    this.catchUp();
   }
 
   /**

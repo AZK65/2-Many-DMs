@@ -5,7 +5,7 @@
  */
 export class ConnectorOperations<Key extends object> {
   private lifecycle = new WeakMap<Key, {
-    kind: "start" | "recover";
+    kind: "start" | "recover" | "refresh";
     startedAt: number;
     promise: Promise<void>;
   }>();
@@ -15,7 +15,7 @@ export class ConnectorOperations<Key extends object> {
 
   runLifecycle(
     key: Key,
-    kind: "start" | "recover",
+    kind: "start" | "recover" | "refresh",
     operation: () => Promise<void>,
   ): Promise<void> {
     const existing = this.lifecycle.get(key);
@@ -34,8 +34,8 @@ export class ConnectorOperations<Key extends object> {
   }
 
   async send<T>(key: Key, operation: () => Promise<T>): Promise<T> {
-    // A ready connector may still be completing its initial backfill. Only a
-    // recovery owns the transport exclusively; that must finish before sends.
+    // Initial backfill and a soft inbox refresh keep the live transport usable.
+    // Only recovery owns it exclusively; that must finish before sends.
     if (this.lifecycle.get(key)?.kind === "recover") {
       throw new Error("Connector is reconnecting; no message was sent");
     }

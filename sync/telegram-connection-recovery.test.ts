@@ -128,6 +128,35 @@ test("repeated recovery keeps one listener set, history scheduler and checkpoint
   assert.deepEqual(f.saved, [f.message], "one live update must be ingested exactly once");
 });
 
+test("manual Telegram resync keeps the live socket, listeners and history checkpoints", async t => {
+  const f = fixture(t);
+  await f.start();
+  await f.adapter.historySync.run();
+  const history = f.adapter.historySync, timer = f.adapter.historyTimer;
+  const before = { ...f.calls };
+  await f.adapter.resync();
+  assert.equal(f.calls.connect, before.connect);
+  assert.equal(f.calls.disconnect, 0);
+  assert.equal(f.calls.authorize, before.authorize);
+  assert.ok(f.calls.dialogs > before.dialogs);
+  assert.equal(f.adapter.historySync, history);
+  assert.equal(f.adapter.historyTimer, timer);
+  assert.equal(f.handlers.length, 3);
+  await f.handlers[0]({ message: f.message });
+  assert.deepEqual(f.saved, [f.message]);
+});
+
+test("manual Telegram resync restores a dropped socket before refreshing history", async t => {
+  const f = fixture(t);
+  await f.start();
+  f.client.connected = false;
+  await f.adapter.resync();
+  assert.equal(f.client.connected, true);
+  assert.equal(f.calls.connect, 2);
+  assert.equal(f.adapter.getStatus().state, "ready");
+  assert.equal(f.handlers.length, 3);
+});
+
 test("concurrent startup, sends and recovery share full initialization, not just connect", async t => {
   const f = fixture(t), gate = deferred(), entered = deferred();
   f.client.getMe = async () => { f.calls.authorize++; entered.resolve(); await gate.promise; return { id: 1, username: "test_account" }; };
