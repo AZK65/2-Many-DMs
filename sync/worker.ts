@@ -1398,21 +1398,27 @@ let shuttingDown = false;
 
 async function seedMissingMedia() {
   // A resync can rediscover old attachment metadata after its local file was
-  // removed. Seed all unresolved X rows; other connectors retain their recent
-  // window so this repair cannot create unnecessary traffic on those accounts.
+  // removed. X and Discord also repair older saved attachments, including
+  // Discord rows that previously retained only filenames. Recovery is paced
+  // per account and recent messages take priority in the durable queue.
   const rows = await prisma.message.findMany({ where: {
-    mediaType: { not: null }, externalKey: { not: null },
+    externalKey: { not: null },
+    OR: [
+      { mediaType: { not: null } },
+      { mediaType: null, conversation: { platform: "discord", account: { driver: "personal-readonly" } },
+        OR: [{ body: { startsWith: "Attachments:" } }, { body: { contains: "\nAttachments:" } }] },
+    ],
     conversation: { accountId: { in: [...adapters.keys()] } },
   }, orderBy: { createdAt: "desc" }, include: { conversation: true } });
   let queued = 0;
   for (const row of rows) {
-    if (row.conversation.platform !== "x" && row.createdAt.getTime() < Date.now() - 72 * 60 * 60_000) continue;
+    if (!["x", "discord"].includes(row.conversation.platform) && row.createdAt.getTime() < Date.now() - 72 * 60 * 60_000) continue;
     const local = row.mediaUrl?.startsWith("/media/") && fs.existsSync(path.join(process.cwd(), "public", row.mediaUrl));
     if (local) continue;
     retention.enqueueMedia({
     accountId: row.conversation.accountId!, platform: row.conversation.platform as InboundMessage["platform"],
     chatExternalId: row.conversation.externalId!, messageExternalId: row.externalKey!, timestamp: row.createdAt,
-    media: { type: row.mediaType as NonNullable<InboundMessage["media"]>["type"], url: null },
+    media: { type: (row.mediaType || "file") as NonNullable<InboundMessage["media"]>["type"], url: null },
     direction: row.direction as "in" | "out", body: "", contact: { externalKey: "", name: "", handle: "" },
     });
     queued++;

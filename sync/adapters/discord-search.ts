@@ -1,3 +1,4 @@
+import { cachedDiscordAttachment, downloadDiscordAttachment } from "../discord-attachments";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -192,13 +193,16 @@ export class DiscordSearchAdapter implements Adapter {
     this.lastCheckedAt = Date.now();
     void this.drainHistory();
   }
-  private async ingest(message: DiscordSearchMessage, edited = false) {
+  private async ingest(message: DiscordSearchMessage, edited = false, recoveredUrl?: string) {
     let chat = this.channels.get(message.channel_id);
     // Never index server channels. New private chats are reconciled through
     // the inbox endpoint rather than inferred from a message or a name.
     if (!chat) { await this.refreshChats(); chat = this.channels.get(message.channel_id); }
     if (!chat || !this.onMessage) return;
     const normalized = privateDiscordMessage(chat, message, this.session.userId);
+    if (normalized?.media && message.attachments?.[0]) {
+      normalized.media.url = recoveredUrl || cachedDiscordAttachment(this.accountId, normalized.messageExternalId, message.attachments[0]) || normalized.media.url;
+    }
     const existing = this.existingContacts.get(message.channel_id);
     if (normalized && existing?.externalKey) {
       normalized.contact.externalKey = existing.externalKey;
@@ -206,6 +210,21 @@ export class DiscordSearchAdapter implements Adapter {
       if (existing.handle) normalized.contact.handle = existing.handle;
     }
     if (normalized) { await this.onMessage({ ...normalized, sourceEdited: edited }); this.lastMessageAt = Date.now(); }
+  }
+  async recoverMedia(chatId: string, messageKey: string): Promise<void> {
+    const match = messageKey.match(/^discord:(\d+):(\d+)$/);
+    if (!match || match[1] !== chatId || !this.channels.has(chatId) || !this.onMessage) throw new Error("This private Discord attachment is not accessible to the connected account.");
+    // Personal accounts cannot use the bot-only single-message endpoint. A
+    // one-message page before the next snowflake refreshes the signed CDN URL.
+    const before = (BigInt(match[2]) + 1n).toString();
+    const page = await this.request<DiscordSearchMessage[]>(`/channels/${chatId}/messages?limit=1&before=${before}`);
+    const message = Array.isArray(page) ? page.find(m => m.id === match[2] && m.channel_id === chatId) : undefined;
+    const chat = this.channels.get(chatId)!;
+    if (!message || !privateDiscordMessage(chat, message, this.session.userId) || !message.attachments?.[0]) throw new Error("Discord no longer provides this attachment.");
+    // Upgrade legacy filename-only rows even if the file download must retry.
+    await this.ingest(message);
+    const url = await downloadDiscordAttachment(this.accountId, messageKey, chatId, message.attachments[0], this.abort.signal);
+    if (!this.stopped) await this.ingest(message, false, url);
   }
   private async drainHistory() {
     if (this.historyRunning || this.stopped || this.fatal) return;

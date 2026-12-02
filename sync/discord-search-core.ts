@@ -1,3 +1,4 @@
+import { discordAttachmentMedia, type DiscordAttachment } from "./discord-attachments";
 import type { InboundMessage } from "./adapters/types";
 
 export type DiscordPerson = { id: string; username?: string; global_name?: string | null; avatar?: string | null; bot?: boolean };
@@ -14,7 +15,7 @@ export function mergeDiscordPrivateChat(previous: DiscordPrivateChat | undefined
 }
 export type DiscordSearchMessage = {
   id: string; channel_id: string; content?: string; timestamp: string; author: DiscordPerson;
-  attachments?: { filename: string; content_type?: string; url?: string }[];
+  attachments?: DiscordAttachment[];
   message_reference?: { message_id?: string };
   referenced_message?: { content?: string; author?: DiscordPerson } | null;
 };
@@ -41,13 +42,15 @@ export function privateDiscordMessage(chat: DiscordPrivateChat, message: Discord
   const peer = people[0] || (message.author.id !== selfId ? message.author : undefined);
   const group = chat.type === 3;
   const name = group ? chat.name || people.map(discordPersonName).join(", ") || "Discord group" : discordPersonName(peer);
-  const attachments = (message.attachments || []).map(file => file.filename).filter(Boolean);
+  const attachment = message.attachments?.[0];
+  const attachments = (message.attachments || []).slice(1).map(file => file.filename).filter(Boolean);
   const body = [message.content || "", attachments.length ? `Attachments: ${attachments.join(", ")}` : ""].filter(Boolean).join("\n");
   // Read-only indexing must never create unread floods or trigger outbound rules,
   // including when the indexed message arrived over the live gateway.
   return {
     platform: "discord", chatExternalId: chat.id, messageExternalId: `discord:${chat.id}:${message.id}`,
     direction: message.author.id === selfId ? "out" : "in", body, timestamp, timestampVerified: true, historical: true,
+    media: attachment ? discordAttachmentMedia(attachment, chat.id) : undefined,
     isGroup: group, inboxCategory: discordInboxCategory(chat),
     contact: { externalKey: group ? `discord-group:${chat.id}` : `discord-user:${peer?.id || chat.id}`,
       name, handle: group ? "Discord group" : peer?.username ? `@${peer.username}` : "Discord member", avatarUrl: group ? undefined : discordPhoto(peer) },
