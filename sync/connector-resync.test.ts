@@ -46,7 +46,7 @@ test("pending sends, platform cooldown and locked or unlinked accounts cannot be
   const send = t.operations.send(t.selected, () => sending.promise);
   assert.throws(() => t.service.start("selected"), /sending or reconnecting/);
   sending.resolve(); await send;
-  t.status.sync = { retryAt: 2_000_000, pendingChats: 1, blockedChats: 1 };
+  t.status.sync = { retryAt: 2_000_000, retryReason: "rate_limited", pendingChats: 1, blockedChats: 1 };
   assert.throws(() => t.service.start("selected"), /cooldown/);
   t.status.sync = undefined; t.status.state = "qr";
   assert.throws(() => t.service.start("selected"), /finish linking/);
@@ -88,7 +88,7 @@ test("soft resync is preferred so unlocked adapters keep their transport and his
 
 test("cooldown discovered during resync is attention, not a false success", async () => {
   const t = setup(); t.service.start("selected");
-  t.status.sync = { retryAt: 2_000_000, pendingChats: 1, blockedChats: 1 }; t.pending.resolve(); await settle();
+  t.status.sync = { retryAt: 2_000_000, retryReason: "rate_limited", pendingChats: 1, blockedChats: 1 }; t.pending.resolve(); await settle();
   assert.equal(t.service.get("selected")?.phase, "attention");
   assert.equal(t.service.get("selected")?.busy, false);
 });
@@ -123,5 +123,21 @@ test("resync errors explain network, authorization and disk failures without exp
     assert.equal(t.service.get("selected")?.phase, "error");
     assert.match(t.service.get("selected")!.message, expected);
     assert.ok(!t.service.get("selected")!.message.includes("private account detail"));
+  }
+});
+
+
+test("network and page recovery are never presented as platform rate limits", async () => {
+  for (const [retryReason, expected] of [["network", /network or VPN/], ["page_load", /inbox could not finish loading/]] as const) {
+    const t = setup();
+    t.status.sync = { retryAt: 2_000_000, retryReason, pendingChats: 1, blockedChats: 0 };
+    assert.throws(() => t.service.start("selected"), expected);
+    assert.deepEqual(t.calls(), [0, 0]);
+    t.status.sync = undefined;
+    t.service.start("selected");
+    t.status.sync = { retryAt: 2_000_000, retryReason, pendingChats: 1, blockedChats: 0 };
+    t.pending.resolve(); await settle();
+    assert.match(t.service.get("selected")!.message, expected);
+    assert.equal(t.service.get("selected")!.phase, "attention");
   }
 });

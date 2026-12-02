@@ -320,7 +320,7 @@ export class XMautrixAdapter implements Adapter {
           olderPending: [...this.jobs.values()].filter(j => !j.recent).length,
           completed: this.completed.size, discovering: Boolean(this.inboxContinuation), pagesFetched: this.pagesFetched,
           lastProgressAt: this.lastProgressAt || undefined } : undefined,
-        blockedChats: [...this.jobs.values()].filter(j => (j.retryAt || 0) > Date.now()).length, retryAt: this.retryAt || undefined,
+        blockedChats: [...this.jobs.values()].filter(j => (j.retryAt || 0) > Date.now()).length, retryAt: this.retryAt || undefined, retryReason: this.retryAt > Date.now() ? "rate_limited" : undefined,
         chats: [...this.jobs].map(([externalId, job]) => ({ externalId, state: job.retryAt && job.retryAt > Date.now() ? "blocked" : "queued", retryAt: job.retryAt })) } };
   }
   async stop() { this.stopped = true; this.state = "disconnected"; this.mediaQueue.clear(); clearTimeout(this.timer); clearInterval(this.inboxTimer); await this.rpc.stop(); }

@@ -178,6 +178,8 @@ export class XAdapter implements Adapter {
   }
   private inboxRetryAt = 0;
   private inboxFailures = 0;
+  private inboxRetryReason?: "network" | "page_load" | "rate_limited";
+  private networkFailures = 0;
   private rateLimitFailures = 0;
   private lastHttp429At = 0;
   private lastRateLimitAt = 0;
@@ -251,6 +253,7 @@ export class XAdapter implements Adapter {
       state: this.state === "ready" && Date.now() < this.inboxRetryAt ? "starting" : this.state,
       detail: this.detail || (this.automaticRepairQueue.size ? `X connected · repairing ${this.automaticRepairQueue.size} chats in the background` : undefined),
       sync: { lastCheckedAt: this.lastInboxCheckedAt || undefined, retryAt: this.inboxRetryAt,
+        retryReason: this.inboxRetryAt > now ? this.inboxRetryReason : undefined,
         pendingChats: [...chats.values()].filter(c => c.state === "queued").length,
         blockedChats: [...chats.values()].filter(c => c.state === "blocked").length, chats: [...chats.values()] },
     };
@@ -612,6 +615,7 @@ export class XAdapter implements Adapter {
       if (savedRetryAt > Date.now()) {
         this.inboxRetryAt = savedRetryAt;
         this.rateLimitUntil = savedRetryAt;
+        this.inboxRetryReason = "rate_limited";
         this.rateLimitFailures = Math.max(1, this.rateLimitFailures);
         this.detail = `X inbox paused to protect the account until ${new Date(
           this.inboxRetryAt
@@ -646,6 +650,7 @@ export class XAdapter implements Adapter {
     );
     this.rateLimitFailures = transition.failures;
     this.rateLimitUntil = transition.retryAt;
+    this.inboxRetryReason = "rate_limited";
     this.inboxRetryAt = Math.max(this.inboxRetryAt, transition.retryAt);
     if (transition.newStrike) this.lastRateLimitAt = Date.now();
     this.detail = `X inbox paused to protect the account until ${new Date(
@@ -660,6 +665,20 @@ export class XAdapter implements Adapter {
         this.inboxRetryAt
       ).toISOString()}`
     );
+  }
+
+  private deferInboxRetry(reason: "network" | "page_load"): void {
+    // Local network recovery must neither inherit a long quota backoff nor
+    // shorten an actual server cooldown that arrived during navigation.
+    if (Date.now() < this.rateLimitUntil) return;
+    this.inboxRetryReason = reason;
+    const retryMs = reason === "network"
+      ? Math.min(120_000, 30_000 * 2 ** Math.min(2, this.networkFailures++))
+      : Math.min(30 * 60_000, Math.max(5 * 60_000,
+        Number(process.env.X_INBOX_RECOVERY_MS || 10 * 60_000)) * 2 ** Math.min(2, this.inboxFailures++));
+    this.inboxRetryAt = Date.now() + retryMs;
+    this.detail = `${reason === "network" ? "X network unavailable" : "X inbox paused after a load error"} · retrying at ${new Date(this.inboxRetryAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`;
+    console.warn(`[x] inbox unavailable (${reason}); retrying in ${Math.ceil(retryMs / 1000)}s`);
   }
 
   private watchForRateLimits(page: Page): void {
@@ -827,17 +846,8 @@ export class XAdapter implements Adapter {
         // A 429 handler may have deliberately parked this route while goto
         // was in flight. Preserve its server deadline instead of overwriting
         // it with the shorter generic network retry.
-        if (Date.now() >= this.rateLimitUntil) {
-          const retryMs = Math.max(
-            5 * 60 * 1000,
-            Number(process.env.X_INBOX_RECOVERY_MS || 10 * 60 * 1000)
-          );
-          this.inboxRetryAt = Date.now() + retryMs;
-          this.detail = `X network unavailable · retrying at ${new Date(
-            this.inboxRetryAt
-          ).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`;
-          console.error("[x] inbox navigation failed; waiting before retry:", error);
-        }
+        this.deferInboxRetry(/net::ERR_|EAI_AGAIN|ENOTFOUND|EHOSTUNREACH|ENETUNREACH/.test(String(error)) ? "network" : "page_load");
+        console.error("[x] inbox navigation failed; waiting before retry:", error);
       }
     }
 
@@ -1326,17 +1336,20 @@ export class XAdapter implements Adapter {
       if (
         !(await this.page.$(xchatSelector(inboxSelector))) &&
         !initial &&
-        Date.now() - this.lastInboxNavigationAt >= recoveryMs
+        (this.inboxRetryReason === "network" || Date.now() - this.lastInboxNavigationAt >= recoveryMs)
       ) {
         // One deliberate navigation after a long quiet period. Never reload on
         // every DOM scan: that was the source of the request storm.
         navigated = true;
         this.lastInboxNavigationAt = Date.now();
-        await this.page.goto("https://x.com/i/chat", {
-          waitUntil: "domcontentloaded",
-        }).catch((error) =>
-          console.error("[x] quiet inbox recovery navigation failed:", error)
-        );
+        try {
+          await this.page.goto("https://x.com/i/chat", { waitUntil: "domcontentloaded" });
+        } catch (error) {
+          if (this.stopping || run !== this.pageRun) return;
+          this.deferInboxRetry(/net::ERR_|EAI_AGAIN|ENOTFOUND|EHOSTUNREACH|ENETUNREACH/.test(String(error)) ? "network" : "page_load");
+          console.error("[x] quiet inbox recovery navigation failed:", error);
+          return;
+        }
         await delay(4000);
       }
       if (this.stopping || run !== this.pageRun || Date.now() < this.inboxRetryAt) return;
@@ -1386,29 +1399,15 @@ export class XAdapter implements Adapter {
           if (Date.now() >= this.inboxRetryAt) this.markRateLimited();
           return;
         }
-        this.inboxFailures += 1;
-        const retryMs = Math.min(
-          30 * 60 * 1000,
-          recoveryMs * 2 ** Math.min(2, this.inboxFailures - 1)
-        );
-        this.inboxRetryAt = Date.now() + retryMs;
-        const networkFailure =
-          diagnostic.url.startsWith("chrome-error://") ||
+        const networkFailure = diagnostic.url.startsWith("chrome-error://") ||
           /ERR_NAME_NOT_RESOLVED|site can.t be reached|network/i.test(diagnostic.body);
-        this.detail = networkFailure
-          ? `X network unavailable · retrying at ${new Date(
-              this.inboxRetryAt
-            ).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`
-          : `X inbox paused after a load error · retrying at ${new Date(
-              this.inboxRetryAt
-            ).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`;
-        console.error(
-          `[x] inbox unavailable (${networkFailure ? "network" : diagnostic.scriptFailure ? "script load" : "page load"}); waiting ${Math.ceil(retryMs / 60000)}m`
-        );
+        this.deferInboxRetry(networkFailure ? "network" : "page_load");
         return;
       }
       if (this.stopping || run !== this.pageRun || Date.now() < this.inboxRetryAt) return;
       this.inboxFailures = 0;
+      this.networkFailures = 0;
+      this.inboxRetryReason = undefined;
       this.lastInboxCheckedAt = Date.now();
       // One successful DOM read only proves the page loaded. Keep recent
       // strikes long enough for a second 429 to receive a longer cooldown;

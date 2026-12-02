@@ -252,3 +252,40 @@ test("cooldown expiry recovers and unlocks General before waiting for messages, 
   assert.equal(events.at(-1), "unlock requests");
   assert.deepEqual(pages[0].navigations, ["https://x.com/i/chat"], "healthy General must not be reloaded");
 });
+
+
+test("network retries back off from 30 seconds to two minutes without changing server cooldowns", async t => {
+  let now = 1_000_000;
+  t.mock.method(Date, "now", () => now);
+  const { adapter } = connectorHarness();
+  for (const ms of [30_000, 60_000, 120_000, 120_000]) {
+    adapter.deferInboxRetry("network");
+    assert.equal(adapter.inboxRetryAt, now + ms);
+    assert.equal(adapter.getStatus().sync.retryReason, "network");
+    now += ms;
+  }
+  adapter.markRateLimited(now + 900_000);
+  await adapter.cooldownParkPromise;
+  const deadline = adapter.inboxRetryAt;
+  adapter.deferInboxRetry("network");
+  assert.equal(adapter.inboxRetryAt, deadline);
+  assert.equal(adapter.getStatus().sync.retryReason, "rate_limited");
+});
+
+test("an expired network retry navigates promptly and a DNS failure schedules the next bounded retry", async t => {
+  t.mock.method(Date, "now", () => 1_000_000);
+  const { adapter, pages } = connectorHarness();
+  adapter.inboxRetryReason = "network";
+  adapter.inboxRetryAt = Date.now() - 1;
+  adapter.lastInboxNavigationAt = Date.now() - 30_000;
+  let attempts = 0;
+  adapter.page.goto = async () => { attempts++; throw new Error("net::ERR_NAME_NOT_RESOLVED"); };
+  await adapter.sync(async () => {});
+  assert.equal(attempts, 1, "network recovery must not wait for the ten-minute quiet-inbox timer");
+  assert.equal(adapter.inboxRetryAt, Date.now() + 30_000);
+  assert.equal(adapter.getStatus().sync.retryReason, "network");
+  // An unexpired wait still blocks all request paths.
+  adapter.parkForCooldown = async () => {};
+  await adapter.sync(async () => {});
+  assert.equal(attempts, 1);
+});

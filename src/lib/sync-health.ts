@@ -12,6 +12,7 @@ export type SyncHealth = {
   pendingChats: number;
   blockedChats: number;
   retryAt?: number;
+  retryReason?: "network" | "page_load" | "rate_limited";
   chats?: ChatSyncIssue[];
   history?: {
     recentReady: number;
@@ -31,11 +32,18 @@ export type SyncStatus = {
   sync?: SyncHealth;
 };
 
+export function syncPauseMessage(health?: SyncHealth) {
+  if (health?.retryReason === "network") return "The platform could not be reached. Sync will retry automatically; check your network or VPN if this continues. Saved messages remain available.";
+  if (health?.retryReason === "page_load") return "The inbox could not finish loading. Sync will retry automatically. Saved messages remain available.";
+  if (health?.retryReason === "rate_limited") return "The platform asked us to wait. Sync will retry automatically after its cooldown. Saved messages remain available.";
+  return "Sync is waiting before another recovery attempt. Saved messages remain available.";
+}
+
 export function syncHealthView(status?: SyncStatus, now = Date.now()) {
   const health = status?.sync;
   const paused = Boolean(health?.retryAt && health.retryAt > now);
   if (!status || status.state === "disabled") return { label: "Status unavailable", tone: "attention", detail: "Message coverage could not be checked." } as const;
-  if (paused) return { label: "Sync paused", tone: "attention", detail: "Automatic recovery is waiting for the platform. Saved messages remain available." } as const;
+  if (paused) return { label: health?.retryReason === "network" ? "Connection interrupted" : "Sync paused", tone: "attention", detail: syncPauseMessage(health) } as const;
   if (status.state !== "ready") return { label: status.state === "qr" ? "Scan QR" : status.state === "starting" ? "Connecting" : status.detail?.toLowerCase().includes("reconnect") ? "Reconnect required" : "Connection interrupted", tone: "attention", detail: status.detail || "New messages may be delayed. Saved history remains available." } as const;
   if (health?.lastCheckedAt && now - health.lastCheckedAt > 15 * 60_000) return { label: "Checks delayed", tone: "attention", detail: "Connected, but the last successful inbox check is over 15 minutes old." } as const;
   if (health?.history) {

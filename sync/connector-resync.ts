@@ -1,3 +1,4 @@
+import { syncPauseMessage } from "../src/lib/sync-health";
 import type { Adapter } from "./adapters/types";
 import type { ConnectorResyncStatus } from "../src/lib/connector-resync";
 import { ConnectorOperations } from "./connector-operations";
@@ -38,7 +39,7 @@ export class ConnectorResync {
     if (job.settled) {
       const live = job.adapter.getStatus();
       if ((live.sync?.retryAt || 0) > this.now()) {
-        Object.assign(s, { phase: "attention", busy: false, message: "The platform asked us to wait. Sync will retry automatically after its cooldown." });
+        Object.assign(s, { phase: "attention", busy: false, message: syncPauseMessage(live.sync) });
       } else if (live.unlock && live.unlock.state !== "unlocked") {
         Object.assign(s, { phase: "attention", busy: false, message: "Open this account’s connection settings to unlock chats." });
       } else if (live.state === "ready") {
@@ -63,7 +64,7 @@ export class ConnectorResync {
     const current = this.get(accountId);
     if (current?.busy) return current;
     const live = adapter.getStatus();
-    if ((live.sync?.retryAt || 0) > this.now()) throw new ResyncError("The platform asked us to wait. Sync will retry automatically after its cooldown.");
+    if ((live.sync?.retryAt || 0) > this.now()) throw new ResyncError(syncPauseMessage(live.sync));
     if (live.state === "qr" || live.state === "disabled" || (live.unlock && live.unlock.state !== "unlocked")) {
       throw new ResyncError("Open this account’s connection settings to finish linking or unlock chats.");
     }

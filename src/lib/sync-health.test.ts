@@ -54,3 +54,14 @@ test("native links do not guess a group destination from a phone or handle", () 
   assert.equal(sourceChatUrl({ ...c, platform: "whatsapp", isGroup: true }), "https://web.whatsapp.com/");
   assert.equal(sourceChatUrl({ ...c, externalId: "https://evil.invalid" }), null);
 });
+
+
+test("paused coverage distinguishes network, loading, server quota and unknown recovery", () => {
+  for (const [retryReason, expected] of [["network", /network or VPN/], ["page_load", /inbox could not finish loading/], ["rate_limited", /platform asked us to wait/], [undefined, /another recovery attempt/]] as const) {
+    const status = { platform: "x", state: "starting", sync: { pendingChats: 3, blockedChats: 0, retryAt: 2000, retryReason } };
+    const view = syncHealthView(status, 1000);
+    assert.equal(view.tone, "attention"); assert.match(view.detail, expected);
+    assert.doesNotMatch(view.detail, /Live messages stay connected/);
+    assert.equal(syncHealthView(status, 3000).label, "Connecting");
+  }
+});
