@@ -61,10 +61,51 @@ test("opening a chat fetches its newest window without resetting older history",
   let n = 0;
   const f = await fixture(t, async () => ({ cursor: ++n === 1 ? "600" : "950", count: 25, hasMore: true }));
   await f.adapter.restoreNext();
-  f.adapter.refreshRecent("100-200"); await f.adapter.restoreNext();
+  f.adapter.refreshRecent("100-200"); await (f.adapter as any).restoreRecent();
   const history = f.calls.filter(c => c.method === "history");
   assert.equal(history[1].args.cursor, "");
   assert.equal(JSON.parse(fs.readFileSync(f.checkpoint, "utf8")).jobs[0][1].cursor, "600");
+});
+
+test("opening a recent chat bypasses a blocked older page without rewinding history", async t => {
+  const old = deferred<any>();
+  const f = await fixture(t, async (_method, args) => args.cursor === "600" ? old.promise : { cursor: "600", count: 25, hasMore: true });
+  await f.adapter.restoreNext();
+  const restoring = f.adapter.restoreNext();
+  f.adapter.refreshRecent("100-200");
+  await (f.adapter as any).restoreRecent();
+  assert.deepEqual(f.calls.filter(c => c.method === "history").map(c => c.args.cursor), ["", "600", ""]);
+  assert.equal(JSON.parse(fs.readFileSync(f.checkpoint, "utf8")).jobs[0][1].cursor, "600");
+  old.resolve({ cursor: "400", count: 25, hasMore: true }); await restoring;
+  assert.equal(JSON.parse(fs.readFileSync(f.checkpoint, "utf8")).jobs[0][1].cursor, "400");
+});
+
+test("foreground recent checks satisfy the queue and remain bounded during failures", async t => {
+  const f = await fixture(t, async () => ({ cursor: "600", count: 25, hasMore: true }));
+  f.adapter.refreshRecent("100-200");
+  await (f.adapter as any).restoreRecent();
+  assert.equal(f.adapter.getStatus().sync?.history?.recentPending, 0);
+  assert.equal(f.adapter.getStatus().sync?.chats?.[0].phase, "older");
+  (f.adapter as any).rpc.request = async () => { throw new MautrixError("rate_limited", "history"); };
+  f.adapter.refreshRecent("100-200");
+  await (f.adapter as any).restoreRecent();
+  assert.ok(f.adapter.getStatus().sync!.retryAt! > Date.now());
+  let calls = 0;
+  (f.adapter as any).rpc.request = async () => { calls++; };
+  await (f.adapter as any).restoreRecent();
+  assert.equal(calls, 0);
+  assert.equal(JSON.parse(fs.readFileSync(f.checkpoint, "utf8")).jobs[0][1].cursor, "600");
+});
+
+test("saved placeholder profiles still fetch exact conversation metadata", async t => {
+  const f = await fixture(t, async method => {
+    assert.equal(method, "conversation");
+    return { conversation_id: "100:300", participants_results: [{ rest_id: "300", result: { core: { name: "Alex", screen_name: "alex" } } }] };
+  });
+  (f.adapter as any).savedContacts.set("100-300", { name: "Member", handle: "Member", isGroup: false });
+  await f.emit({ event: "message", nativeId: "profile-saved", message: { conversation_id: "100:300", time: "1790000000000", message_data: { sender_id: "300", text: "Synthetic" } } });
+  assert.equal(f.messages[0].contact.name, "Alex");
+  assert.equal(f.calls.filter(c => c.method === "conversation").length, 1);
 });
 
 test("completed chats are not requeued by another inbox snapshot", async t => {
@@ -181,6 +222,19 @@ test("an explicit older-history request takes priority without resetting its cur
 function fakeConnector(overrides: any = {}) {
   return { platform: "x" as const, start: async () => {}, stop: async () => {}, send: async () => ({ messageExternalId: "x:confirmed", timestamp: new Date().toISOString() }), unlockChat: async () => ({ state: "unlocked" as const, updatedAt: Date.now() }), getStatus: () => ({ platform: "x" as const, state: "ready" as const }), ...overrides };
 }
+
+test("automatic attachment recovery never replaces a healthy live connector", async () => {
+  let stopped = 0, browsers = 0, recovered = 0;
+  const adapter = new XHybridAdapter({ accountId: "fixture", primary: fakeConnector({ stop: async () => { stopped++; } }),
+    browserFactory: () => { browsers++; return fakeConnector({ recoverMedia: async () => { recovered++; } }); } });
+  await adapter.start(async () => {});
+  await assert.rejects(adapter.recoverMedia("100-200", "x:file", { automatic: true }), /deferred/);
+  assert.equal(stopped, 0); assert.equal(browsers, 0);
+  assert.equal((await adapter.send("100-200", "Text remains live")).messageExternalId, "x:confirmed");
+  await adapter.recoverMedia("100-200", "x:file", { automatic: false });
+  assert.equal(stopped, 1); assert.equal(browsers, 1); assert.equal(recovered, 1);
+  await adapter.stop();
+});
 
 test("fallback starts only after primary shutdown, never alongside it", async () => {
   const stopped = deferred<void>(); const order: string[] = [];

@@ -335,7 +335,7 @@ import { KeywordAlertControl } from "./KeywordAlertControl";
 import { ChatSearch } from "./ChatSearch";
 import { WisprDictation } from "./WisprDictation";
 import { appendDictation } from "@/lib/wispr-bridge";
-import { chatSyncIssue, sourceChatUrl, syncHealthView, type SyncStatus } from "@/lib/sync-health";
+import { chatSyncIssue, chatHistoryView, sourceChatUrl, syncHealthView, type SyncStatus } from "@/lib/sync-health";
 import {
   ArchiveIcon,
   CheckCircleIcon,
@@ -723,9 +723,10 @@ export function ChatThread({
   const discordSearchChat = conversation.platform === "discord" && conversation.account?.driver === "personal-readonly";
   const canSyncConversation = conversation.platform !== "discord" || discordBotChat || discordSearchChat;
   const historyIssue = chatSyncIssue(conversation.externalId, syncStatus?.sync);
+  const historyView = chatHistoryView(conversation.externalId, conversation.previewOnly, syncStatus?.sync);
   const nativeChatUrl = sourceChatUrl(conversation);
   const syncDelayed = syncStatus && (syncStatus.state !== "ready" || (syncStatus.sync?.retryAt || 0) > Date.now() || Boolean(syncStatus.sync?.lastCheckedAt && Date.now() - syncStatus.sync.lastCheckedAt > 15 * 60_000));
-  const historyLabel = syncDelayed ? "Sync delayed" : historyIssue?.state === "blocked" ? "History delayed" : historyIssue || conversation.previewOnly ? "History pending" : "History";
+  const historyLabel = syncDelayed ? "Sync delayed" : historyView.label;
   const canReactConversation =
     !readOnly &&
     (conversation.platform === "telegram" ||
@@ -2006,7 +2007,7 @@ export function ChatThread({
             compact ? "px-3 py-1.5 text-xs" : "px-3 py-2 text-xs"
           }`}
         >
-          <DownloadIcon className={`h-3.5 w-3.5 ${loadingHistory ? "animate-pulse" : syncDelayed || historyIssue || conversation.previewOnly ? "text-amber-500" : ""}`} />
+          <DownloadIcon className={`h-3.5 w-3.5 ${loadingHistory ? "animate-pulse" : syncDelayed || historyView.attention ? "text-amber-500" : ""}`} />
           <span className="history-button-label">{loadingHistory ? "Recovering…" : historyLabel}</span>
           {!loadingHistory && (
             <span
@@ -2030,7 +2031,7 @@ export function ChatThread({
             >
               <div className="mb-2 rounded-lg bg-slate-50 p-3 text-xs leading-5 text-slate-600 dark:bg-[#272727] dark:text-neutral-300">
                 <p className="font-semibold">{historyLabel === "History" ? syncHealthView(syncStatus).label : historyLabel}</p>
-                <p className="mt-1">{syncDelayed ? syncHealthView(syncStatus).detail : historyIssue?.state === "blocked" ? "Recovery could not finish. Saved messages are safe, but this thread may be incomplete." : historyIssue ? "A background history check is queued for this chat. This is not proof that messages are missing." : conversation.previewOnly ? "The latest item is an X inbox preview. Full messages and sender details are still being checked." : syncHealthView(syncStatus).detail}</p>
+                <p className="mt-1">{syncDelayed ? syncHealthView(syncStatus).detail : historyView.detail || syncHealthView(syncStatus).detail}</p>
                 {historyIssue?.retryAt ? <p className="mt-1">Automatic retry after {new Date(historyIssue.retryAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}.</p> : null}
                 {syncStatus?.sync?.lastCheckedAt ? <p className="mt-1">Platform inbox checked at {new Date(syncStatus.sync.lastCheckedAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}. Older history may still be incomplete.</p> : null}
                 {nativeChatUrl && <a role="menuitem" href={nativeChatUrl} target="_blank" rel="noopener noreferrer" className="mt-2 inline-flex rounded font-semibold text-accent underline underline-offset-2 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent">Open {PLATFORMS[conversation.platform].label}{conversation.platform === "x" ? " chat" : " inbox"} ↗</a>}

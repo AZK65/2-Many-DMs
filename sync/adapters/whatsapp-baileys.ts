@@ -5,7 +5,6 @@ import QRCode from "qrcode";
 import qrcodeTerminal from "qrcode-terminal";
 import makeWASocket, {
   useMultiFileAuthState,
-  fetchLatestBaileysVersion,
   downloadContentFromMessage,
   DisconnectReason,
   getContentType,
@@ -22,6 +21,7 @@ import { isGenericDirectIdentity } from "../../src/lib/direct-contact-identity";
 import { nativeMutationId } from "../../src/lib/message-mutations";
 import { drainWhatsAppEvents } from "../whatsapp-event-buffer";
 import { createWhatsAppReceiveLogger, WhatsAppReceiveHealth } from "../whatsapp-receive-health";
+import { resolveWhatsAppVersion } from "../whatsapp-version";
 import type {
   Adapter,
   AdapterStatus,
@@ -153,6 +153,7 @@ export class WhatsAppBaileysAdapter implements Adapter {
   private credentialsWrite: Promise<void> = Promise.resolve();
   private connectionPromise?: Promise<void>;
   private reconnectAttempts = 0;
+  private lastWorkingVersion?: [number, number, number];
   private lastMessageSavedAt = 0;
   private connectedAt = 0;
   private eventFlushTimer?: ReturnType<typeof setInterval>;
@@ -276,8 +277,9 @@ export class WhatsAppBaileysAdapter implements Adapter {
         }
       }
     }
-    const { version } = await fetchLatestBaileysVersion();
+    const { version, source } = await resolveWhatsAppVersion(this.lastWorkingVersion);
     if (this.stopped || generation !== this.connectionGeneration) return;
+    console.log(`[whatsapp:baileys] client version ${version.join(".")} (${source})`);
     // TODO(proxy): route the WS through this.proxyUrl per-account via an Agent
     // (needs https-proxy-agent). Omitted for now to keep the adapter dependency-light.
 
@@ -329,6 +331,7 @@ export class WhatsAppBaileysAdapter implements Adapter {
         qrcodeTerminal.generate(qr, { small: true });
       }
       if (connection === "open") {
+        this.lastWorkingVersion = version;
         this.state = "ready";
         this.relinking = false;
         this.reconnectAttempts = 0;
@@ -358,6 +361,7 @@ export class WhatsAppBaileysAdapter implements Adapter {
         this.qr = null;
         this.detail = loggedOut
           ? "Logged out — preparing a new QR"
+          : code === 405 ? "WhatsApp rejected the connection. Checking for an updated client version…"
           : `Reconnecting automatically${code ? ` (${code})` : ""}`;
         console.error(
           `[whatsapp:baileys] connection closed (code ${code})${

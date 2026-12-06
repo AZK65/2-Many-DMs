@@ -253,10 +253,10 @@ export class XAdapter implements Adapter {
     )) this.scheduleReconnect();
     const now = Date.now();
     const chats = new Map<string, import("../../src/lib/sync-health").ChatSyncIssue>();
-    for (const repair of this.automaticRepairQueue.values()) chats.set(repair.id, { externalId: repair.id, state: "queued" });
+    for (const repair of this.automaticRepairQueue.values()) chats.set(repair.id, { externalId: repair.id, state: "queued", phase: repair.recentKey === repair.previewKey ? "older" : "recent" });
     for (const [key, retryAt] of this.repairRetryAt) if (retryAt > now) {
       const externalId = key.replace(/^(general|spam):/, "");
-      chats.set(externalId, { externalId, state: "blocked", retryAt });
+      chats.set(externalId, { ...chats.get(externalId), externalId, state: "blocked", retryAt });
     }
     return {
       platform: "x",

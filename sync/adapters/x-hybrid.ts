@@ -78,7 +78,17 @@ export class XHybridAdapter implements Adapter {
   async refreshAvatar(...args: Parameters<NonNullable<Adapter["refreshAvatar"]>>) { return this.active.refreshAvatar ? this.active.refreshAvatar(...args) : { source: "unavailable" as const }; }
   async editMessage(...args: Parameters<NonNullable<Adapter["editMessage"]>>) { await this.useBrowser(); if (!this.active.editMessage) throw new Error("Editing is unavailable"); await this.active.editMessage(...args); }
   async deleteMessage(...args: Parameters<NonNullable<Adapter["deleteMessage"]>>) { await this.useBrowser(); if (!this.active.deleteMessage) throw new Error("Deleting is unavailable"); await this.active.deleteMessage(...args); }
-  async recoverMedia(...args: Parameters<NonNullable<Adapter["recoverMedia"]>>) { await this.useBrowser(); if (!this.active.recoverMedia) throw new Error("Attachment recovery is unavailable"); await this.active.recoverMedia(...args); }
+  async recoverMedia(...args: Parameters<NonNullable<Adapter["recoverMedia"]>>) {
+    // The durable archive retries old missing files automatically. That must
+    // never shut down a healthy live connector just to launch the browser.
+    // Mautrix downloads attachments as history arrives; unresolved files stay
+    // queued, and an explicit recovery can still use the browser fallback.
+    if (this.active === this.primary && args[2]?.automatic && !this.primary.recoverMedia)
+      throw new Error("Attachment recovery deferred while the live X connector is active");
+    if (!this.active.recoverMedia) await this.useBrowser();
+    if (!this.active.recoverMedia) throw new Error("Attachment recovery is unavailable");
+    await this.active.recoverMedia(...args);
+  }
   getStatus(): AdapterStatus {
     const status = this.active.getStatus();
     return { ...status, ...(this.switching && this.active === this.primary ? { state: "starting" as const } : {}),

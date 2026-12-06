@@ -69,7 +69,7 @@ export function ConnectorResyncControl({ accountId, label, disabled = false }: {
     <button type="button" onClick={() => void resync()} disabled={busy || disabled}
       aria-label={`${busy ? "Resyncing" : "Resync"} ${label}`} title={`Refresh only ${label}. Saved history is kept.`}
       className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-medium text-accent transition-colors hover:bg-accent/10 active:bg-accent/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:cursor-default disabled:opacity-50">
-      <RefreshIcon className={`h-3.5 w-3.5 shrink-0 ${busy && job?.phase !== "attention" ? "motion-safe:animate-spin" : ""}`} />
+      <span aria-hidden="true"><RefreshIcon className={`h-3.5 w-3.5 shrink-0 ${busy && job?.phase !== "attention" ? "motion-safe:animate-spin" : ""}`} /></span>
       {busy ? job?.phase === "attention" ? "Still reconnecting" : "Resyncing…" : "Resync"}
     </button>
     {(error || job) && <p role={error || job?.phase === "error" ? "alert" : "status"} className={`mt-1 max-w-xs text-xs leading-5 ${error || job?.phase === "error" || job?.phase === "attention" ? "text-amber-700 dark:text-amber-400" : "text-slate-500 dark:text-neutral-400"}`}>{error || job?.message}</p>}

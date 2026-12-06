@@ -3,6 +3,7 @@
 export type ChatSyncIssue = {
   externalId: string;
   state: "queued" | "blocked";
+  phase?: "recent" | "older";
   retryAt?: number;
 };
 
@@ -65,6 +66,17 @@ export function chatSyncIssue(externalId: string | null, health?: SyncHealth) {
   // topics share the parent channel's recovery state.
   const id = externalId.replace(/__t\d+$/, "");
   return health?.chats?.find(chat => chat.externalId === id);
+}
+
+export function chatHistoryView(externalId: string | null, previewOnly: boolean | undefined, health?: SyncHealth) {
+  const issue = chatSyncIssue(externalId, health);
+  if (previewOnly) return { label: "Recent messages pending", attention: true,
+    detail: "The latest item is an inbox preview. Opening this chat prioritizes its full recent messages and sender details." };
+  if (issue?.phase === "older") return { label: "Older history", attention: false,
+    detail: issue.state === "blocked" ? "Recent messages are loaded. Older history is waiting for a retry; you can keep chatting." : "Recent messages are loaded. Older history is restoring in the background; you can keep chatting." };
+  if (issue) return { label: issue.state === "blocked" ? "Recent check delayed" : "Checking messages", attention: true,
+    detail: "Saved messages are available. The recent-message check has not finished yet; older history is separate." };
+  return { label: "History", attention: false, detail: "" };
 }
 
 export function sourceChatUrl(conversation: { platform: string; externalId: string | null; inboxCategory: string; isGroup: boolean; contact: { handle: string } }) {

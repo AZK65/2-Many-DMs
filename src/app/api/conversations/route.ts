@@ -101,6 +101,7 @@ export async function GET(req: NextRequest) {
           followUpAt: true,
           snoozedUntil: true,
           lastOpenedAt: true,
+          contact: { select: { name: true, handle: true, avatarUrl: true } },
         },
       }),
       latestMessageMap(),

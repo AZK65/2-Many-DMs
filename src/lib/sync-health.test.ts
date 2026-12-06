@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { chatSyncIssue, sourceChatUrl, syncHealthView } from "./sync-health";
+import { chatSyncIssue, chatHistoryView, sourceChatUrl, syncHealthView } from "./sync-health";
 import { matchesChatKind, needsReply } from "./inbox-triage";
 
 test("connected is not evidence of complete history", () => {
@@ -23,6 +23,15 @@ test("history issues match the exact peer and its forum topics", () => {
   assert.equal(chatSyncIssue("123__t9", sync)?.state, "queued");
   assert.equal(chatSyncIssue("1234", sync), undefined);
   assert.equal(chatSyncIssue(null, sync), undefined);
+});
+
+test("older restoration does not mark loaded recent messages pending", () => {
+  const sync = { pendingChats: 1, blockedChats: 0, chats: [{ externalId: "123", state: "queued" as const, phase: "older" as const }] };
+  assert.equal(chatHistoryView("123", false, sync).attention, false);
+  assert.equal(chatHistoryView("123", false, sync).label, "Older history");
+  assert.equal(chatHistoryView("123", true, sync).attention, true, "an unresolved inbox preview still needs a recent check");
+  assert.equal(chatHistoryView("123", false, { ...sync, chats: [{ externalId: "123", state: "queued", phase: "recent" }] }).attention, true);
+  assert.match(chatHistoryView("123", false, { ...sync, chats: [{ externalId: "123", state: "blocked", phase: "older" }] }).detail, /Recent messages are loaded/);
 });
 
 test("recent-message progress is separate from complete older histories", () => {

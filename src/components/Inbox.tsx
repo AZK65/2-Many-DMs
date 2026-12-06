@@ -58,7 +58,8 @@ import { EmailHistory } from "./EmailHistory";
 import { TodoTray } from "./TodoTray";
 
 import type { ConnectionsData } from "./ConnectionsModal";
-import { chatSyncIssue, type SyncStatus } from "@/lib/sync-health";
+import { chatSyncIssue, chatHistoryView, type SyncStatus } from "@/lib/sync-health";
+import { mergeConversationPoll } from "@/lib/conversation-poll";
 import { matchesChatKind, needsReply, type ChatKind } from "@/lib/inbox-triage";
 import { NotificationCenter } from "./NotificationCenter";
 import { SyncRestartControl } from "./SyncRestartControl";
@@ -543,8 +544,7 @@ export function Inbox({ readOnly = false }: { readOnly?: boolean }) {
           if (!updates) return;
           setLoadError(null);
 
-          // A newly synced conversation needs its contact/account metadata,
-          // which is intentionally absent from the lightweight poll response.
+          // New conversations still need the complete contact/account snapshot.
           if (updates.some((update) => !conversationIdsRef.current.has(update.id))) {
             return fetch("/api/conversations", { cache: "no-store" })
               .then((response) => {
@@ -567,10 +567,7 @@ export function Inbox({ readOnly = false }: { readOnly?: boolean }) {
           setConversations((current) =>
             current
               .filter((conversation) => byId.has(conversation.id))
-              .map((conversation) => ({
-                ...conversation,
-                ...byId.get(conversation.id)!,
-              }))
+              .map((conversation) => mergeConversationPoll(conversation, byId.get(conversation.id)!))
               .sort(
                 (left, right) =>
                   (order.get(left.id) ?? Number.MAX_SAFE_INTEGER) -
@@ -2607,7 +2604,7 @@ export function Inbox({ readOnly = false }: { readOnly?: boolean }) {
                         {snoozeLabel(c.snoozedUntil!)}
                       </span>
                     )}
-                    {(c.previewOnly || chatSyncIssue(c.externalId, connectionFor(c)?.sync)) && <span title="History check pending. Open the chat's history menu for details." aria-label="History check pending"><ClockIcon className="h-3 w-3 text-amber-500" /></span>}
+                    {chatHistoryView(c.externalId, c.previewOnly, connectionFor(c)?.sync).attention && <span title="Recent messages are still being checked. Open the chat for priority loading." aria-label="Recent messages pending"><ClockIcon className="h-3 w-3 text-amber-500" /></span>}
                     <span title={new Date(c.lastMessageAt).toLocaleString()}>
                       {inboxDateTime(c.lastMessageAt)}
                     </span>

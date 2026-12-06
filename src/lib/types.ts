@@ -162,9 +162,8 @@ export interface ConversationDTO {
   contact: ContactDTO;
 }
 
-// The inbox polls frequently for live message and triage changes. Contact,
-// folder, and account metadata are intentionally omitted because they are
-// loaded once with the full conversation snapshot.
+// Include the small identity projection so resolved profiles replace loading
+// labels in an already-open inbox. Other contact metadata stays in the snapshot.
 export type ConversationPollDTO = Pick<
   ConversationDTO,
   | "id"
@@ -181,7 +180,7 @@ export type ConversationPollDTO = Pick<
   | "lastDirection"
   | "lastMessageDelivery"
   | "previewOnly"
->;
+> & { contact?: Pick<ContactDTO, "name" | "handle" | "avatarUrl"> };
 
 export type MediaType = "image" | "video" | "audio" | "sticker" | "file";
 

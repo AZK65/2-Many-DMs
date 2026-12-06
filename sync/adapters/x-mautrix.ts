@@ -45,6 +45,10 @@ export class XMautrixAdapter implements Adapter {
   private mediaQueue = new Map<string, () => Promise<void>>();
   private mediaRunning = 0;
   private urgent = new Set<string>();
+  private recentBusy = false;
+  private recentRetryAt = new Map<string, number>();
+  private recentTimer?: NodeJS.Timeout;
+  private nextRecentAt = 0;
   private requestedHistory = new Set<string>();
   private preferHistory = true;
   private pagesFetched = 0;
@@ -144,10 +148,11 @@ export class XMautrixAdapter implements Adapter {
     const findSender = () => members(conversation).find(p => (p.rest_id || p.result?.rest_id) === senderId)?.result;
     // A saved group name is not a participant roster. Fetch missing metadata
     // once per chat, coalescing concurrent messages and pacing unavailable users.
-    if ((!conversation && !saved && !groupHint) || (groupHint && !findSender()?.core &&
-        Date.now() - (this.metadataChecked.get(chat) || 0) >= 60_000)) {
+    const unresolvedPeer = !members(conversation).some(p => (p.rest_id || p.result?.rest_id) !== this.userId && p.result?.core);
+    if (Date.now() - (this.metadataChecked.get(chat) || 0) >= 60_000 &&
+        ((!groupHint && unresolvedPeer && (!saved || isXPlaceholderIdentity(saved.name))) || (groupHint && !findSender()?.core))) {
       try { conversation = await this.loadConversation(chat); }
-      catch (error) { if (!saved && !groupHint) throw error; }
+      catch { /* Missing profile metadata must not discard a verified message. */ }
     }
     const peer = members(conversation).find(p => (p.rest_id || p.result?.rest_id) !== this.userId)?.result;
     const isGroup = Boolean(conversation?.group_metadata || saved?.isGroup || /^g/.test(chat));
@@ -230,11 +235,12 @@ export class XMautrixAdapter implements Adapter {
     return (result.cursor?.cursor_id && result.cursor.pull_finished !== true) || result.messageCursor?.pull_finished === false ? result : undefined;
   }
   private scheduleHistory() {
+    this.scheduleRecent();
     if (this.stopped || this.state !== "ready" || this.historyBusy || this.sendCount) return;
     const now = Date.now();
-    const availableAt = Math.min(this.urgent.size ? now : Infinity,
+    const availableAt = Math.min(
       this.inboxContinuation && !this.inboxBusy ? Math.max(now, this.inboxRetryAt) : Infinity,
-      ...[...this.jobs.values()].map(job => Math.max(now, job.retryAt || 0)));
+      ...[...this.jobs].filter(([id]) => !this.urgent.has(id)).map(([, job]) => Math.max(now, job.retryAt || 0)));
     if (!Number.isFinite(availableAt)) return;
     // Recent/explicit requests take priority. Bulk history is paced separately,
     // with longer persistent cooldowns when X refuses requests.
@@ -244,20 +250,53 @@ export class XMautrixAdapter implements Adapter {
     this.timerAt = due;
     this.timer = setTimeout(() => { this.timer = undefined; void this.restoreNext().catch(() => {}).finally(() => this.scheduleHistory()); }, Math.max(0, due - now));
   }
+  private scheduleRecent() {
+    if (this.stopped || this.state !== "ready" || this.recentBusy || this.sendCount || !this.urgent.size) return;
+    const due = Math.max(this.retryAt, this.nextRecentAt, Math.min(...[...this.urgent].map(id => this.recentRetryAt.get(id) || 0)));
+    clearTimeout(this.recentTimer);
+    this.recentTimer = setTimeout(() => {
+      this.recentTimer = undefined;
+      void this.restoreRecent().finally(() => this.scheduleHistory());
+    }, Math.max(0, due - Date.now()));
+  }
+  /** A single foreground lane: opening a chat never waits on an older page. */
+  private async restoreRecent() {
+    if (this.stopped || this.state !== "ready" || this.recentBusy || this.sendCount || Date.now() < this.retryAt) return;
+    const chat = [...this.urgent].find(id => (this.recentRetryAt.get(id) || 0) <= Date.now());
+    if (!chat) return;
+    this.recentBusy = true;
+    const job = this.jobs.get(chat);
+    try {
+      const result = await this.rpc.request<HistoryResult>("history", { conversation: xMautrixConversationId(chat), cursor: "" }, 20_000);
+      if (this.stopped) return;
+      if (result.hasMore && !result.cursor) throw new Error("X history cursor did not advance");
+      this.urgent.delete(chat); this.recentRetryAt.delete(chat);
+      this.pagesFetched++; this.lastProgressAt = Date.now();
+      // Satisfy an outstanding recent check, but never rewind an older cursor
+      // or replace progress made by a concurrent background request.
+      if ((job?.recent && this.jobs.get(chat) === job) || (!job && !this.jobs.has(chat) && !this.completed.has(chat))) {
+        this.jobs.delete(chat);
+        if (result.hasMore) this.jobs.set(chat, { cursor: result.cursor, recent: false, lastMessageAt: job?.lastMessageAt });
+        else this.completed.add(chat);
+      }
+      this.save();
+    } catch (error) {
+      this.recentRetryAt.set(chat, Date.now() + 60_000);
+      if (error instanceof MautrixError && error.code === "rate_limited") this.deferRateLimit();
+    } finally { this.recentBusy = false; this.nextRecentAt = Date.now() + 500; }
+  }
   /** One bounded historical page per turn; sends and socket events never await it. */
   async restoreNext() {
     if (this.historyBusy || this.sendCount || this.stopped || this.state !== "ready" || Date.now() < this.retryAt) return;
     this.historyBusy = true;
     this.nextHistoryAt = Date.now() + 3000;
     let active: [string, Job] | undefined;
-    let urgent: string | undefined;
     try {
-      urgent = this.urgent.values().next().value;
-      const eligible = [...this.jobs].filter(([, job]) => (job.retryAt || 0) <= Date.now());
+      const eligible = [...this.jobs].filter(([id, job]) => !this.urgent.has(id) && (job.retryAt || 0) <= Date.now());
       const requested = eligible.find(([id]) => this.requestedHistory.has(id));
       const recent = eligible.filter(([, job]) => job.recent).sort((a, b) => (b[1].lastMessageAt || 0) - (a[1].lastMessageAt || 0))[0];
-      this.nextHistoryAt = Date.now() + (this.rateLimitLevel ? Math.min(15_000, 3000 * (this.rateLimitLevel + 1)) : urgent || requested || recent ? 500 : 3000);
-      if (!urgent && !requested && !recent && this.inboxContinuation && !this.inboxBusy && Date.now() >= this.inboxRetryAt && (!this.preferHistory || !eligible.length)) {
+      this.nextHistoryAt = Date.now() + (this.rateLimitLevel ? Math.min(15_000, 3000 * (this.rateLimitLevel + 1)) : requested || recent ? 500 : 3000);
+      if (!requested && !recent && this.inboxContinuation && !this.inboxBusy && Date.now() >= this.inboxRetryAt && (!this.preferHistory || !eligible.length)) {
         this.inboxBusy = true;
         const last = this.inboxContinuation;
         let result: InboxResult;
@@ -269,15 +308,14 @@ export class XMautrixAdapter implements Adapter {
         this.inboxRetryAt = 0;
         this.preferHistory = true;
       } else {
-        active = urgent ? [urgent, { cursor: "", recent: true }] : requested || recent || eligible[0];
+        active = requested || recent || eligible[0];
         if (!active) return;
         const [id, job] = active;
         const result = await this.rpc.request<HistoryResult>("history", { conversation: xMautrixConversationId(id), cursor: job.cursor });
         if (result.hasMore && (!result.cursor || result.cursor === job.cursor)) throw new Error("X history cursor did not advance");
         this.pagesFetched++;
         this.lastProgressAt = Date.now();
-        if (urgent) this.urgent.delete(urgent);
-        else {
+        {
           this.requestedHistory.delete(id);
           // Rotate successful older pages so one long chat cannot monopolize
           // restoration. Discover older chats between deeper history pages.
@@ -289,8 +327,7 @@ export class XMautrixAdapter implements Adapter {
       }
       this.save();
     } catch (error) {
-      if (urgent) this.urgent.delete(urgent);
-      else if (active) { const [id, job] = active; this.requestedHistory.delete(id); this.jobs.set(id, { ...job, attempts: (job.attempts || 0) + 1, retryAt: Date.now() + 60_000 }); }
+      if (active) { const [id, job] = active; this.requestedHistory.delete(id); this.jobs.set(id, { ...job, attempts: (job.attempts || 0) + 1, retryAt: Date.now() + 60_000 }); }
       else this.inboxRetryAt = Date.now() + 60_000;
       if (error instanceof MautrixError && error.code === "rate_limited") this.deferRateLimit();
       this.save();
@@ -324,7 +361,7 @@ export class XMautrixAdapter implements Adapter {
           completed: this.completed.size, discovering: Boolean(this.inboxContinuation), pagesFetched: this.pagesFetched,
           lastProgressAt: this.lastProgressAt || undefined } : undefined,
         blockedChats: [...this.jobs.values()].filter(j => (j.retryAt || 0) > Date.now()).length, retryAt: this.retryAt || undefined, retryReason: this.retryAt > Date.now() ? "rate_limited" : undefined,
-        chats: [...this.jobs].map(([externalId, job]) => ({ externalId, state: job.retryAt && job.retryAt > Date.now() ? "blocked" : "queued", retryAt: job.retryAt })) } };
+        chats: [...this.jobs].map(([externalId, job]) => ({ externalId, phase: job.recent ? "recent" : "older", state: job.retryAt && job.retryAt > Date.now() ? "blocked" : "queued", retryAt: job.retryAt })) } };
   }
-  async stop() { this.stopped = true; this.state = "disconnected"; this.mediaQueue.clear(); clearTimeout(this.timer); clearInterval(this.inboxTimer); await this.rpc.stop(); }
+  async stop() { this.stopped = true; this.state = "disconnected"; this.mediaQueue.clear(); clearTimeout(this.timer); clearTimeout(this.recentTimer); clearInterval(this.inboxTimer); await this.rpc.stop(); }
 }
