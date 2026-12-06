@@ -3,6 +3,7 @@ import type { InboundMessage, InboundReaction } from "./adapters/types";
 import { isPlaceholderIdentity, type WhatsAppIdentity } from "./whatsapp-identity";
 import { isXTypingPreview, isNativeXMessageKey, normalizeXMessageText, richerXMessageText, xPreviewMatchesText } from "./x-message-text";
 import { telegramPlaceholderRepair } from "./telegram-message-content";
+import { isXPlaceholderIdentity } from "./x-contact-identity";
 
 const X_MEDIA_PREVIEWS: Record<string, string[]> = {
   image: ["Sent a photo", "Sent an image", "Photo", "Image"],
@@ -76,10 +77,11 @@ async function persistInboundNow(m: InboundMessage): Promise<string | null> {
       isGroup: !!m.isGroup,
     },
     update: {
-      // A transient WhatsApp lookup failure must not erase a saved identity.
-      ...(m.platform !== "whatsapp" || !isPlaceholderIdentity(m.contact.name)
+      // Transient platform profile hydration must not erase a saved identity.
+      ...((m.platform !== "whatsapp" || !isPlaceholderIdentity(m.contact.name)) &&
+        (m.platform !== "x" || !isXPlaceholderIdentity(m.contact.name))
         ? { name: m.contact.name } : {}),
-      handle: m.contact.handle,
+      ...(m.platform !== "x" || !isXPlaceholderIdentity(m.contact.handle) ? { handle: m.contact.handle } : {}),
       ...(m.isGroup ? { isGroup: true } : {}),
       // Only overwrite the avatar when we actually fetched one.
       ...(m.contact.avatarUrl ? { avatarUrl: m.contact.avatarUrl } : {}),
@@ -690,6 +692,26 @@ export function persistRead(
 
 export function persistInbound(m: InboundMessage): Promise<string | null> {
   return serializeWrite(() => persistInboundNow(m));
+}
+
+/** Profile hydration must not wait for a new message or a history download.
+ * Only repair placeholders/missing fields; retain user-edited names and chat state. */
+export function repairXContactIdentity(accountId: string, chatExternalId: string,
+  identity: { name?: string; handle?: string; avatarUrl?: string }): Promise<boolean> {
+  return serializeWrite(async () => {
+    const chat = await prisma.conversation.findUnique({
+      where: { accountId_externalId: { accountId, externalId: chatExternalId } },
+      select: { platform: true, contact: true },
+    });
+    if (!chat || chat.platform !== "x") return false;
+    const saved = chat.contact;
+    const data: { name?: string; handle?: string; avatarUrl?: string } = {};
+    if (isXPlaceholderIdentity(saved.name) && !isXPlaceholderIdentity(identity.name)) data.name = identity.name!.trim();
+    if (isXPlaceholderIdentity(saved.handle) && !isXPlaceholderIdentity(identity.handle)) data.handle = identity.handle!.trim();
+    if (!saved.avatarUrl && identity.avatarUrl) data.avatarUrl = identity.avatarUrl;
+    if (Object.keys(data).length) await prisma.contact.update({ where: { id: saved.id }, data });
+    return true;
+  });
 }
 
 // Metadata-only repair: no new chats, messages, unread changes or automations.

@@ -15,7 +15,8 @@ import { isXRateLimitRelevant, xRateLimitTransition, xRetryDeadline } from "../x
 import { inspectXChatGate, waitForXChatGate } from "../x-chat-gate";
 import { isXChatPin, type XUnlockState } from "../../src/lib/x-unlock-state";
 import { mergeXHistory, orderXMinuteMessages, parseXDate, parseXMessageInfoDate, stableXInboxDate, xInboxDateIsEstimate, xSnowflakeDate, xHistoryMatchesPreview, xMediaPreviewExpectation, type XLatestPreview } from "../x-history";
-import { prisma, reconcileXConversationTime } from "../store";
+import { prisma, reconcileXConversationTime, repairXContactIdentity } from "../store";
+import { xProfileAvatar } from "../x-contact-identity";
 import { scrollXSurface } from "../x-dom-scroll";
 import { readXMessageDom, readXAttachmentBytes } from "../x-message-dom";
 import { focusXComposer, X_COMPOSER_SELECTOR } from "../x-composer";
@@ -162,6 +163,16 @@ export class XAdapter implements Adapter {
   private pageRun = 0;
   private conversationPreviews = new Map<string, string>();
   private avatarSources: XAvatarSources;
+  private observedProfiles = new Map<string, string>();
+
+  private async refreshObservedProfile(conv: ScrapedConversation): Promise<void> {
+    if (!this.accountId) return;
+    const identity = { name: conv.name, handle: conv.handle || conv.name,
+      avatarUrl: existingAvatar(`x_${conv.id}`) || xProfileAvatar(conv.avatar) };
+    const signature = JSON.stringify(identity);
+    if (this.observedProfiles.get(conv.id) === signature) return;
+    if (await repairXContactIdentity(this.accountId, conv.id, identity)) this.observedProfiles.set(conv.id, signature);
+  }
 
   async refreshAvatar(chatExternalId: string): Promise<import("./types").AvatarRefreshResult> {
     this.assertNotCoolingDown();
@@ -1046,6 +1057,8 @@ export class XAdapter implements Adapter {
     // Discovery and live reads can overlap. Serialize checkpoints so one
     // pushed preview is saved once, and failed writes remain retryable.
     const write = this.previewWrites.then(async () => {
+      if (!current()) return false;
+      await this.refreshObservedProfile(conv);
       if (isXTypingPreview(conv.preview)) return false;
       const key = `${conv.inboxCategory}:${conv.id}`;
       const previewKey = previewSignature(conv);
@@ -1441,6 +1454,10 @@ export class XAdapter implements Adapter {
       ).filter((item) => !generalIds.has(item.id));
       if (run !== this.pageRun) return;
       this.avatarSources.remember([...generalConversations, ...requestConversations]);
+      for (const conv of [...generalConversations, ...requestConversations]) {
+        if (run !== this.pageRun || this.stopping) return;
+        await this.refreshObservedProfile(conv);
+      }
       const changedGeneral = generalConversations.filter(
         (conversation) =>
           this.conversationPreviews.get(`general:${conversation.id}`) !==

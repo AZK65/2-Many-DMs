@@ -51,6 +51,10 @@ test("failed repairs remain queued durably and respect their retry deadline", as
   const { adapter } = fixture();
   adapter.busy = false;
   adapter.enqueueAutomaticRepair(conversation("blocked"));
+  // Exercise the older-history retry policy; new chats first have a separate
+  // recent-window pass with its own cooldown.
+  const repair = adapter.automaticRepairQueue.get("general:blocked");
+  repair.recentKey = repair.previewKey;
   let attempts = 0;
   adapter.requestHistory = async () => { attempts++; throw Error("X request conversation was not found"); };
   await adapter.processAutomaticRepair(); await adapter.processAutomaticRepair(); await adapter.processAutomaticRepair();

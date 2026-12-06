@@ -74,6 +74,20 @@ test("completed chats are not requeued by another inbox snapshot", async t => {
   assert.equal(f.adapter.getStatus().sync?.pendingChats, 0);
 });
 
+test("resolved direct profiles replace saved loading labels and include the peer avatar", async t => {
+  const f = await fixture(t);
+  (f.adapter as any).savedContacts.set("100-200", { name: "Member", handle: "Member", isGroup: false });
+  await f.emit({ event: "conversation", conversation: { conversation_id: "100:200", participants_results: [
+    { rest_id: "100", result: { core: { name: "Me" }, avatar: { image_url: "https://pbs.twimg.com/profile_images/self.jpg" } } },
+    { rest_id: "200", result: { core: { name: "Alex", screen_name: "alex" }, avatar: { image_url: "https://pbs.twimg.com/profile_images/peer.jpg" } } },
+  ] } });
+  await f.emit({ event: "message", nativeId: "profile", message: { conversation_id: "100:200", time: "1790000000000", message_data: { sender_id: "200", text: "Synthetic" } } });
+  assert.equal(f.messages[0].contact.name, "Alex");
+  assert.equal(f.messages[0].contact.handle, "alex");
+  assert.equal(f.messages[0].contact.avatarUrl, "https://pbs.twimg.com/profile_images/peer.jpg");
+  assert.equal(f.calls.filter(c => c.method === "conversation").length, 0);
+});
+
 test("latest inbox checks do not wait for or replace the older inbox continuation", async t => {
   const f = await fixture(t);
   const older = { cursor: { cursor_id: "old-page", graph_snapshot_id: "old-snapshot" } };
@@ -241,6 +255,7 @@ test("group messages keep their exact author, handle and avatar across roster so
   await f.emit({ event: "message", nativeId: "group-native", historical: true, message: { conversation_id: "g500", time: "1790000000000", message_data: { sender_id: "200", text: "Project update" } } });
   assert.equal(f.messages[0].contact.name, "Project");
   assert.equal(f.messages[0].isGroup, true);
+  assert.equal(f.messages[0].contact.avatarUrl, undefined, "one member's photo must not become the group photo");
   assert.deepEqual(f.messages[0].sender, { externalKey: "x:user:200", name: "Alex", handle: "alex", avatarUrl: "https://pbs.twimg.com/profile_images/synthetic.jpg" });
   assert.equal(f.messages[0].historical, true);
   assert.equal(f.calls.filter(c => c.method === "conversation").length, 0);

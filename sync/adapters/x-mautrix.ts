@@ -6,6 +6,7 @@ import { isXChatPin, type XUnlockState } from "../../src/lib/x-unlock-state";
 import { MautrixError, MautrixProcess, type MautrixRPC, type MautrixEvent } from "../x-mautrix-process";
 import { xBrowserConversationId, xMautrixConversationId } from "../x-mautrix-pilot";
 import { saveMedia, extFromMime } from "../media";
+import { isXPlaceholderIdentity, xProfileAvatar } from "../x-contact-identity";
 
 type Job = { cursor: string; recent: boolean; retryAt?: number; attempts?: number; lastMessageAt?: number };
 type InboxResult = { cursor?: { cursor_id?: string; graph_snapshot_id?: string; pull_finished?: boolean }; maxSequence?: string; messageCursor?: { max_local_sequence_id?: string; pull_finished?: boolean } };
@@ -155,7 +156,9 @@ export class XMautrixAdapter implements Adapter {
       externalKey: `x:user:${senderId}`, name: author?.core?.name || author?.core?.screen_name || "Member",
       handle: author?.core?.screen_name, avatarUrl: author?.avatar?.image_url,
     } : undefined;
-    const name = saved?.name || conversation?.group_metadata?.group_name || peer?.core?.name || peer?.core?.screen_name || "X user";
+    const name = [saved?.name, conversation?.group_metadata?.group_name, peer?.core?.name, peer?.core?.screen_name]
+      .find(value => !isXPlaceholderIdentity(value)) || "X user";
+    const handle = [saved?.handle, peer?.core?.screen_name, name].find(value => !isXPlaceholderIdentity(value)) || chat;
     const attachment = event.attachments?.[0] || m.message_data?.attachment;
     const info = attachment?.photo || attachment?.video || attachment?.animated_gif || attachment?.file || attachment?.media;
     const mediaType = attachment?.photo ? "image" : info?.audio_only ? "audio" : attachment?.video || attachment?.animated_gif ? "video" : "file";
@@ -163,7 +166,7 @@ export class XMautrixAdapter implements Adapter {
       direction: m.message_data?.sender_id === this.userId ? "out" : "in", body: m.message_data?.text || "",
       timestamp: new Date(timestamp), timestampVerified: true, historical: event.historical === true,
       inboxCategory: m.trusted === undefined ? saved?.inboxCategory : m.trusted === false ? "spam" : "general", isGroup, sender,
-      contact: { externalKey: `x:${chat}`, name, handle: saved?.handle || peer?.core?.screen_name || name },
+      contact: { externalKey: `x:${chat}`, name, handle, ...(!isGroup ? { avatarUrl: xProfileAvatar(peer?.avatar?.image_url) } : {}) },
       ...(info ? { media: { type: mediaType, url: null, name: info.filename, isGif: Boolean(attachment?.animated_gif) } } : {}),
       ...(m.message_data?.reply_data?.id ? { replyToExternalKey: `x:${m.message_data.reply_data.id}`, replyPreview: m.message_data.reply_data.text } : {}),
     };
