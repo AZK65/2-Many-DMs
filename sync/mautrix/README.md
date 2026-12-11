@@ -19,7 +19,8 @@ not written to the database, browser storage, logs or app files, and does not sy
 through iCloud. Other platforms have no plaintext storage fallback.
 
 The Keychain helper reads/writes through private pipes. It disarms automatic
-unlock before releasing a PIN and rearms it only after the inbox opens; rejected,
+unlock before releasing a PIN and rearms it only after X verifies the PIN and opens
+the live socket. Inbox-history failures do not invalidate that verified PIN; rejected,
 uncertain or interrupted attempts stay paused across worker restarts. Forget PIN
 removes the Keychain item without closing the currently unlocked connection.
 The helper builds once with the installed macOS Swift compiler into ignored
@@ -47,6 +48,10 @@ The connector supports encrypted text receiving/sending and encrypted attachment
 downloads. History has its own resumable cursor and bounded worker. Recent
 windows take priority, and neither sends nor live socket events wait for an
 older-history request. Opening a chat does not reset its deep-history cursor.
+Messages using an unsupported encryption format keep exact repair identities in
+the private checkpoint. They hold only the affected chat's history for a paced
+retry; unrelated inbox messages continue. The connector does not fabricate their
+contents or claim that affected history is complete.
 
 Unsupported outbound attachments, mentions, replies and explicit edit/delete
 operations switch to the saved browser **before** attempting the operation.

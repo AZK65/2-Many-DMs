@@ -103,6 +103,31 @@ func TestCancelledEventDoesNotClaimStorage(t *testing.T) {
 	}
 }
 
+func TestUnsupportedMessageRequiresDurableRepairAcknowledgement(t *testing.T) {
+	for _, accepted := range []bool{false, true} {
+		output := eventWriter{make(chan map[string]any, 1)}
+		b := &bridge{output: output}
+		result := make(chan bool, 1)
+		go func() {
+			result <- b.event(context.Background(), &types.XChatUnsupportedMessage{SequenceID: "900", ConversationID: "1:2", Version: 9})
+		}()
+		evt := <-output.emitted
+		if evt["event"] != "unsupported" || evt["sequenceId"] != "900" || evt["conversationId"] != "1:2" {
+			t.Fatal("repair event lost exact identity")
+		}
+		select {
+		case <-result:
+			t.Fatal("unsupported event acknowledged before durable repair storage")
+		default:
+		}
+		ack, _ := b.acknowledgements.Load(evt["eventId"])
+		ack.(chan bool) <- accepted
+		if actual := <-result; actual != accepted {
+			t.Fatal("ignored failed repair storage")
+		}
+	}
+}
+
 func TestKeysConcurrentHistoryAndLiveAccess(t *testing.T) {
 	keys := newKeys()
 	ctx := context.Background()

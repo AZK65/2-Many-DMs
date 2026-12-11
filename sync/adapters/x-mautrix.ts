@@ -41,6 +41,8 @@ export class XMautrixAdapter implements Adapter {
     return request;
   }
   private completed = new Set<string>();
+  private unsupportedEvents = new Map<string, string>();
+  private hasUnsupported(chat: string) { return [...this.unsupportedEvents.values()].includes(chat); }
   private savedContacts = new Map<string, { name: string; handle: string; isGroup: boolean; inboxCategory: "general" | "spam" }>();
   private mediaQueue = new Map<string, () => Promise<void>>();
   private mediaRunning = 0;
@@ -76,12 +78,12 @@ export class XMautrixAdapter implements Adapter {
   }
   private save() {
     fs.mkdirSync(path.dirname(this.checkpoint), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(this.checkpoint + ".tmp", JSON.stringify({ version: 1, jobs: [...this.jobs], completed: [...this.completed], continuation: this.inboxContinuation, sequence: this.lastInboxSequence, pagesFetched: this.pagesFetched, lastProgressAt: this.lastProgressAt, retryAt: this.retryAt, rateLimitLevel: this.rateLimitLevel }), { mode: 0o600 });
+    fs.writeFileSync(this.checkpoint + ".tmp", JSON.stringify({ version: 1, jobs: [...this.jobs], completed: [...this.completed], unsupportedEvents: [...this.unsupportedEvents], continuation: this.inboxContinuation, sequence: this.lastInboxSequence, pagesFetched: this.pagesFetched, lastProgressAt: this.lastProgressAt, retryAt: this.retryAt, rateLimitLevel: this.rateLimitLevel }), { mode: 0o600 });
     fs.renameSync(this.checkpoint + ".tmp", this.checkpoint);
   }
   async start(onMessage: (message: InboundMessage) => Promise<void>) {
     this.onMessage = onMessage;
-    try { const saved = JSON.parse(fs.readFileSync(this.checkpoint, "utf8")); if (saved.version === 1) { this.jobs = new Map(saved.jobs); this.completed = new Set(saved.completed || []); this.inboxContinuation = saved.continuation; this.lastInboxSequence = saved.sequence || ""; this.pagesFetched = saved.pagesFetched || 0; this.lastProgressAt = saved.lastProgressAt || 0; this.retryAt = Number(saved.retryAt) || 0; this.rateLimitLevel = Math.max(0, Math.min(5, Number(saved.rateLimitLevel) || 0)); } } catch {}
+    try { const saved = JSON.parse(fs.readFileSync(this.checkpoint, "utf8")); if (saved.version === 1) { this.jobs = new Map(saved.jobs); this.completed = new Set(saved.completed || []); this.unsupportedEvents = new Map(saved.unsupportedEvents || []); this.inboxContinuation = saved.continuation; this.lastInboxSequence = saved.sequence || ""; this.pagesFetched = saved.pagesFetched || 0; this.lastProgressAt = saved.lastProgressAt || 0; this.retryAt = Number(saved.retryAt) || 0; this.rateLimitLevel = Math.max(0, Math.min(5, Number(saved.rateLimitLevel) || 0)); } } catch {}
     let cookies: Record<string, string>;
     if (this.options.session) cookies = { auth_token: this.options.session.authToken, ct0: this.options.session.ct0 };
     else if (process.env.X_AUTH_TOKEN && process.env.X_CT0) cookies = { auth_token: process.env.X_AUTH_TOKEN, ct0: process.env.X_CT0 };
@@ -108,12 +110,16 @@ export class XMautrixAdapter implements Adapter {
     this.unlockState = { state: "verifying", detail: "Checking your PIN and live connection with X…", startedAt: Date.now(), updatedAt: Date.now() };
     try {
       await this.rpc.request("unlock", { pin });
+      if (this.stopped) throw new MautrixError("stopped", "unlock");
       this.state = "ready";
-      // Verify one inbox page, then restore older pages in the background.
-      await this.refreshInbox();
-      this.unlockState = { state: "unlocked", detail: "Connected and ready. Older history restores in the background.", updatedAt: Date.now(), pinVerified: true };
+      // The bridge has verified the PIN and opened the live socket. A failed
+      // history page must not relock that socket or disarm a verified saved PIN.
+      this.unlockState = { state: "unlocked", detail: "Connected and ready. Recent chats sync first; older history follows in the background.", updatedAt: Date.now(), pinVerified: true };
+      clearInterval(this.inboxTimer);
       this.inboxTimer = setInterval(() => void this.refreshInbox().catch(() => {}), 60_000);
-      this.scheduleHistory();
+      // Start the newest inbox immediately without holding the unlock response
+      // behind page ingestion. Failed pages keep their cursor for the next poll.
+      void this.refreshInbox().catch(() => {});
     } catch (error) {
       this.state = "disconnected";
       const code = error instanceof MautrixError ? error.code : "connector_error";
@@ -124,6 +130,18 @@ export class XMautrixAdapter implements Adapter {
   private async receive(event: MautrixEvent) {
     if (this.stopped) throw new Error("Connector stopped");
     if (event.event === "connection") { this.state = event.ready ? "ready" : "starting"; return; }
+    if (event.event === "unsupported") {
+      const chat = xBrowserConversationId(event.conversationId || "");
+      const sequence = String(event.sequenceId || "");
+      if (!chat || !/^\d+$/.test(sequence) || (this.unsupportedEvents.has(sequence) && this.unsupportedEvents.get(sequence) !== chat)) throw new Error("Invalid unsupported X message identity");
+      this.unsupportedEvents.set(sequence, chat);
+      this.completed.delete(chat);
+      this.jobs.set(chat, { ...(this.jobs.get(chat) || { cursor: "", recent: true }), retryAt: Date.now() + 15 * 60_000 });
+      // The bridge only acknowledges this event after the retry entry is saved.
+      // Never invent message text or mark this conversation's history complete.
+      this.save(); this.scheduleHistory();
+      return;
+    }
     if (event.event === "conversation") {
       const conversation = event.conversation as Conversation;
       const id = xBrowserConversationId(conversation.conversation_id);
@@ -176,6 +194,15 @@ export class XMautrixAdapter implements Adapter {
       ...(m.message_data?.reply_data?.id ? { replyToExternalKey: `x:${m.message_data.reply_data.id}`, replyPreview: m.message_data.reply_data.text } : {}),
     };
     await this.onMessage!(message);
+    const sequence = String(m.id || "");
+    if (this.unsupportedEvents.get(sequence) === chat) {
+      this.unsupportedEvents.delete(sequence);
+      if (!this.hasUnsupported(chat)) {
+        const repair = this.jobs.get(chat);
+        if (repair) this.jobs.set(chat, { ...repair, retryAt: undefined });
+      }
+      this.save(); this.scheduleHistory();
+    }
     // Attachments must never hold up live-text acknowledgement or a send.
     if (info?.media_hash_key && !this.mediaQueue.has(id) && this.mediaQueue.size < 100) {
       this.mediaQueue.set(id, async () => {
@@ -274,7 +301,7 @@ export class XMautrixAdapter implements Adapter {
       this.pagesFetched++; this.lastProgressAt = Date.now();
       // Satisfy an outstanding recent check, but never rewind an older cursor
       // or replace progress made by a concurrent background request.
-      if ((job?.recent && this.jobs.get(chat) === job) || (!job && !this.jobs.has(chat) && !this.completed.has(chat))) {
+      if (!this.hasUnsupported(chat) && ((job?.recent && this.jobs.get(chat) === job) || (!job && !this.jobs.has(chat) && !this.completed.has(chat)))) {
         this.jobs.delete(chat);
         if (result.hasMore) this.jobs.set(chat, { cursor: result.cursor, recent: false, lastMessageAt: job?.lastMessageAt });
         else this.completed.add(chat);
@@ -320,7 +347,8 @@ export class XMautrixAdapter implements Adapter {
           // Rotate successful older pages so one long chat cannot monopolize
           // restoration. Discover older chats between deeper history pages.
           this.jobs.delete(id);
-          if (result.hasMore) this.jobs.set(id, { cursor: result.cursor, recent: false, lastMessageAt: job.lastMessageAt });
+          if (this.hasUnsupported(id)) this.jobs.set(id, { ...job, retryAt: Date.now() + 15 * 60_000 });
+          else if (result.hasMore) this.jobs.set(id, { cursor: result.cursor, recent: false, lastMessageAt: job.lastMessageAt });
           else this.completed.add(id);
           if (!job.recent) this.preferHistory = false;
         }

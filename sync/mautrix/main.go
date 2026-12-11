@@ -126,8 +126,13 @@ func (b *bridge) emit(v any) {
 func (b *bridge) event(ctx context.Context, evt types.TwitterEvent) bool {
 	msg, ok := evt.(*types.Message)
 	if !ok {
-		if _, unsupported := evt.(*types.XChatUnsupportedMessage); unsupported {
-			return false
+		if unsupported, ok := evt.(*types.XChatUnsupportedMessage); ok {
+			if unsupported.SequenceID == "" || unsupported.ConversationID == "" {
+				return false
+			}
+			// Keep an exact, durable repair entry before allowing unrelated
+			// inbox messages past a format this version cannot decrypt.
+			return b.deliver(ctx, map[string]any{"event": "unsupported", "sequenceId": unsupported.SequenceID, "conversationId": unsupported.ConversationID})
 		}
 		return true
 	}
@@ -140,11 +145,15 @@ func (b *bridge) event(ctx context.Context, evt types.TwitterEvent) bool {
 	if id == "" || msg.ConversationID == "" {
 		return false
 	}
+	return b.deliver(ctx, map[string]any{"event": "message", "message": msg, "attachments": msg.MessageData.Attachments, "nativeId": id, "historical": ctx.Value(historicalKey{}) == true, "receivedAt": time.Now().UnixMilli()})
+}
+func (b *bridge) deliver(ctx context.Context, event map[string]any) bool {
 	eventID := fmt.Sprint(b.eventCounter.Add(1))
 	done := make(chan bool, 1)
 	b.acknowledgements.Store(eventID, done)
 	defer b.acknowledgements.Delete(eventID)
-	b.emit(map[string]any{"event": "message", "eventId": eventID, "message": msg, "attachments": msg.MessageData.Attachments, "nativeId": id, "historical": ctx.Value(historicalKey{}) == true, "receivedAt": time.Now().UnixMilli()})
+	event["eventId"] = eventID
+	b.emit(event)
 	select {
 	case accepted := <-done:
 		return accepted

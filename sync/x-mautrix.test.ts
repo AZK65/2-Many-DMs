@@ -9,6 +9,68 @@ import { MautrixError, type MautrixEvent, type MautrixRPC } from "./x-mautrix-pr
 import type { InboundMessage } from "./adapters/types";
 
 function deferred<T>() { let resolve!: (value: T) => void; let reject!: (error: Error) => void; const promise = new Promise<T>((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; }
+
+test("verified PIN and live messages remain usable when initial inbox history fails", async t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "mautrix-unlock-test-"));
+  const inbox = deferred<any>();
+  let firstInbox = true;
+  const calls: string[] = [];
+  const messages: InboundMessage[] = [];
+  let emit!: (event: MautrixEvent) => Promise<void>;
+  const rpc: MautrixRPC = { request: async <T>(method: string, args?: any) => {
+    calls.push(method);
+    if (method === "start") return { userId: "100" } as T;
+    if (method === "unlock") return { ready: true } as T;
+    if (method === "inbox") {
+      if (firstInbox) { firstInbox = false; return inbox.promise; }
+      return { maxSequence: "900", cursor: { pull_finished: true } } as T;
+    }
+    if (method === "send") return { messageId: args.messageId, timestamp: "1790000000000" } as T;
+    if (method === "history") return { cursor: "800", hasMore: false, count: 0 } as T;
+    throw new Error(`Unexpected ${method}`);
+  }, stop: async () => {} };
+  const adapter = new XMautrixAdapter({ accountId: "fixture", checkpoint: path.join(directory, "checkpoint.json"),
+    session: { authToken: "synthetic", ct0: "synthetic" }, rpcFactory: handler => { emit = handler; return rpc; } });
+  t.after(async () => { await adapter.stop(); fs.rmSync(directory, { recursive: true, force: true }); });
+  await adapter.start(async message => { messages.push(message); });
+  const unlocked = await adapter.unlockChat("0000");
+  assert.equal(unlocked.state, "unlocked");
+  assert.equal(unlocked.pinVerified, true);
+  assert.equal(adapter.getStatus().sync?.lastCheckedAt, undefined);
+  inbox.reject(new MautrixError("timeout", "inbox"));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(adapter.getStatus().state, "ready");
+  assert.equal(adapter.getStatus().unlock?.state, "unlocked");
+  await emit({ event: "conversation", conversation: { conversation_id: "100:200", participants_results: [
+    { rest_id: "200", result: { core: { name: "Test Person", screen_name: "test" } } },
+  ] } });
+  await emit({ event: "message", nativeId: "live-after-history-failure", historical: false,
+    message: { conversation_id: "100:200", time: "1790000000000", message_data: { sender_id: "200", text: "Synthetic live receipt" } } });
+  assert.equal(messages.length, 1);
+  assert.match((await adapter.send("100-200", "Synthetic send")).messageExternalId, /^x:/);
+  await adapter.resync();
+  assert.ok(adapter.getStatus().sync?.lastCheckedAt);
+  assert.equal(calls.filter(method => method === "unlock").length, 1);
+});
+
+test("a rejected PIN never starts inbox history or confirms a live connection", async t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "mautrix-rejected-test-"));
+  const calls: string[] = [];
+  const adapter = new XMautrixAdapter({ accountId: "fixture", checkpoint: path.join(directory, "checkpoint.json"),
+    session: { authToken: "synthetic", ct0: "synthetic" }, rpcFactory: () => ({ request: async <T>(method: string) => {
+      calls.push(method);
+      if (method === "start") return { userId: "100" } as T;
+      throw new MautrixError("incorrect_pin", method);
+    }, stop: async () => {} }) });
+  t.after(async () => { await adapter.stop(); fs.rmSync(directory, { recursive: true, force: true }); });
+  await adapter.start(async () => {});
+  const result = await adapter.unlockChat("0000");
+  assert.equal(result.state, "rejected");
+  assert.notEqual(result.pinVerified, true);
+  assert.deepEqual(calls, ["start", "unlock"]);
+  assert.equal(adapter.getStatus().state, "disconnected");
+});
+
 async function fixture(t: any, custom?: (method: string, args: any) => Promise<any>) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "mautrix-test-"));
   const checkpoint = path.join(directory, "checkpoint.json");
@@ -113,6 +175,58 @@ test("completed chats are not requeued by another inbox snapshot", async t => {
   await f.adapter.restoreNext();
   await f.emit({ event: "conversation", conversation: { conversation_id: "100:200" } });
   assert.equal(f.adapter.getStatus().sync?.pendingChats, 0);
+});
+
+test("unsupported messages persist exact repair entries while other chats continue", async t => {
+  const f = await fixture(t, async () => ({ cursor: "10", count: 1, hasMore: false }));
+  await f.adapter.restoreNext();
+  assert.equal(f.adapter.getStatus().sync?.pendingChats, 0);
+  await f.emit({ event: "unsupported", conversationId: "100:200", sequenceId: "900" });
+  const saved = JSON.parse(fs.readFileSync(f.checkpoint, "utf8"));
+  assert.deepEqual(saved.unsupportedEvents, [["900", "100-200"]]);
+  assert.equal(saved.completed.includes("100-200"), false);
+  assert.equal(f.adapter.getStatus().sync?.blockedChats, 1);
+  assert.equal(f.messages.length, 0);
+  await f.emit({ event: "conversation", conversation: { conversation_id: "100:300" } });
+  await f.adapter.restoreNext();
+  assert.equal(f.calls.filter(c => c.method === "history").at(-1)?.args.conversation, "100:300");
+  assert.equal(f.adapter.getStatus().sync?.pendingChats, 1);
+  // A new, unrelated message in the affected chat must not erase its gap.
+  await f.emit({ event: "message", nativeId: "newer", message: { id: "901", conversation_id: "100:200", time: "1790000000000", message_data: { sender_id: "200", text: "New message" } } });
+  assert.equal(f.messages.length, 1);
+  assert.equal(JSON.parse(fs.readFileSync(f.checkpoint, "utf8")).unsupportedEvents.length, 1);
+  await f.emit({ event: "message", nativeId: "recovered", message: { id: "900", conversation_id: "100:200", time: "1790000000000", message_data: { sender_id: "200", text: "Recovered message" } } });
+  assert.deepEqual(JSON.parse(fs.readFileSync(f.checkpoint, "utf8")).unsupportedEvents, []);
+  await f.adapter.restoreNext();
+  assert.equal(f.adapter.getStatus().sync?.pendingChats, 0);
+});
+
+test("unsupported history cannot complete or advance a page, and survives restart", async t => {
+  const history = deferred<any>();
+  const f = await fixture(t, async () => history.promise);
+  const restoring = f.adapter.restoreNext();
+  await f.emit({ event: "unsupported", conversationId: "100:200", sequenceId: "900" });
+  history.resolve({ cursor: "800", count: 1, hasMore: false });
+  await restoring;
+  let saved = JSON.parse(fs.readFileSync(f.checkpoint, "utf8"));
+  assert.equal(saved.jobs[0][1].cursor, "");
+  assert.equal(saved.completed.includes("100-200"), false);
+  await f.adapter.stop();
+  const restored = new XMautrixAdapter({ accountId: "fixture", checkpoint: f.checkpoint,
+    session: { authToken: "synthetic", ct0: "synthetic" }, rpcFactory: () => ({ request: async <T>() => ({ userId: "100" } as T), stop: async () => {} }) });
+  t.after(() => restored.stop());
+  await restored.start(async () => {});
+  assert.equal(restored.getStatus().sync?.blockedChats, 1);
+  assert.equal((restored as any).unsupportedEvents.get("900"), "100-200");
+});
+
+test("repair storage failure rejects acknowledgement and invalid identities are rejected", async t => {
+  const f = await fixture(t);
+  await assert.rejects(f.emit({ event: "unsupported", conversationId: "100:200", sequenceId: "invalid" }), /identity/);
+  fs.unlinkSync(f.checkpoint);
+  fs.mkdirSync(f.checkpoint);
+  await assert.rejects(f.emit({ event: "unsupported", conversationId: "100:200", sequenceId: "900" }));
+  assert.equal(f.messages.length, 0);
 });
 
 test("resolved direct profiles replace saved loading labels and include the peer avatar", async t => {
