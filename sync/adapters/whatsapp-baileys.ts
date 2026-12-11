@@ -25,7 +25,7 @@ import { nativeMutationId } from "../../src/lib/message-mutations";
 import { drainWhatsAppEvents } from "../whatsapp-event-buffer";
 import { createWhatsAppReceiveLogger, WhatsAppReceiveHealth } from "../whatsapp-receive-health";
 import { resolveWhatsAppVersion } from "../whatsapp-version";
-import { WhatsAppDecryptionRecovery } from "../whatsapp-decryption-recovery";
+import { WhatsAppDecryptionRecovery, normalizeWhatsAppPhoneCopy } from "../whatsapp-decryption-recovery";
 import { makeCompatibleWhatsAppSignalRepository } from "../whatsapp-legacy-group-keys";
 import type {
   Adapter,
@@ -426,16 +426,17 @@ export class WhatsAppBaileysAdapter implements Adapter {
     });
 
     // Live messages (and our own echoed sends, fromMe).
-    sock.ev.on("messages.upsert", async ({ messages, type }: any) => {
+    sock.ev.on("messages.upsert", async ({ messages, type, requestId }: any) => {
       if (generation !== this.connectionGeneration || this.stopped) return;
       if (type !== "notify" && type !== "append") return;
-      for (const msg of messages) {
+      for (const original of messages) {
+        const msg = normalizeWhatsAppPhoneCopy(original, requestId);
         this.receiveHealth.upsert(msg, proto.WebMessageInfo.StubType.CIPHERTEXT);
         try {
           const recovered = this.recoverCiphertext(msg);
           if (!recovered) continue;
           const im = await this.toInbound(recovered, false);
-          if (im && (type === "append" || recovered !== msg)) im.historical = true;
+          if (im && (type === "append" || recovered !== original || requestId)) im.historical = true;
           if (im && this.onMessage) {
             await this.onMessage(im);
             this.lastMessageSavedAt = Date.now();

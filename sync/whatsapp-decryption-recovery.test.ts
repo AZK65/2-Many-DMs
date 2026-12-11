@@ -3,7 +3,7 @@ import test from "node:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { WhatsAppDecryptionRecovery } from "./whatsapp-decryption-recovery";
+import { WhatsAppDecryptionRecovery, normalizeWhatsAppPhoneCopy } from "./whatsapp-decryption-recovery";
 const key = { remoteJid: "100@g.us", id: "message-a", participant: "200@s.whatsapp.net", fromMe: false };
 const envelope = { key, messageTimestamp: 1_700_000_000, message: { conversation: "saved plaintext" } };
 function fixture(t: any) {
@@ -130,4 +130,18 @@ test("group retry requests only a verified incoming packet once, never an outgoi
   recovery.senderRetried(attempted);
   const restarted = new WhatsAppDecryptionRecovery(directory);
   assert.equal(restarted.groupRetryNode([...restarted.gaps.values()][0]), undefined);
+});
+
+test("a decoded phone copy supersedes the stale ciphertext flag without changing identity or time", () => {
+  const restored = { ...envelope, messageStubType: 2, messageStubParameters: ["missing key"] };
+  const normalized = normalizeWhatsAppPhoneCopy(restored, "phone-request");
+  assert.equal(normalized.messageStubType, undefined);
+  assert.equal(normalized.messageStubParameters, undefined);
+  assert.equal(normalized.key, restored.key);
+  assert.equal(normalized.message, restored.message);
+  assert.equal(normalized.messageTimestamp, restored.messageTimestamp);
+  assert.equal(restored.messageStubType, 2, "do not mutate Baileys' cached envelope");
+  assert.equal(normalizeWhatsAppPhoneCopy(restored), restored, "an uncorrelated partial decrypt must not clear an error");
+  const failed = { key, messageStubType: 2 };
+  assert.equal(normalizeWhatsAppPhoneCopy(failed, "phone-request"), failed, "an empty phone response is not recovery");
 });

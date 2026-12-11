@@ -1,4 +1,4 @@
-import { BufferJSON, jidNormalizedUser } from "@whiskeysockets/baileys";
+import { BufferJSON, jidNormalizedUser, proto } from "@whiskeysockets/baileys";
 import { DurableRecords } from "./retention";
 
 type MessageKey = { id?: string | null; remoteJid?: string | null; participant?: string | null; fromMe?: boolean | null };
@@ -9,7 +9,7 @@ function identity(key?: MessageKey) {
   return key?.id && key.remoteJid ? `${jid(key.remoteJid)}:${key.id}:${key.fromMe ? "me" : "them"}` : "";
 }
 
-/** Retain only retry metadata. Crypto errors and session keys are never saved.
+/** Retain retry metadata and ciphertext. Crypto errors and session keys are never saved.
  * Duplicate ciphertext can be un-decryptable after its ratchet key was consumed;
  * a verified local envelope is still recoverable without resetting the session. */
 export class WhatsAppDecryptionRecovery {
@@ -73,4 +73,12 @@ export class WhatsAppDecryptionRecovery {
     const id = identity(message.key);
     if (id && message.message) this.gaps.remove(id);
   }
+}
+
+/** Baileys merges a phone's decoded copy into its cached failure envelope but
+ * can leave the old CIPHERTEXT flag behind. Only a correlated phone response
+ * with actual content can supersede that flag; ordinary failures stay pending. */
+export function normalizeWhatsAppPhoneCopy<T extends { message?: unknown; messageStubType?: number | null; messageStubParameters?: string[] | null }>(message: T, requestId?: string): T {
+  if (!requestId || !message.message || message.messageStubType !== proto.WebMessageInfo.StubType.CIPHERTEXT) return message;
+  return { ...message, messageStubType: undefined, messageStubParameters: undefined };
 }
