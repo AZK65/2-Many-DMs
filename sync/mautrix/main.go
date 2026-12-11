@@ -30,18 +30,19 @@ import (
 )
 
 type request struct {
-	ID           string               `json:"id"`
-	Method       string               `json:"method"`
-	Cookies      map[string]string    `json:"cookies"`
-	PIN          string               `json:"pin"`
-	Conversation string               `json:"conversation"`
-	Cursor       string               `json:"cursor"`
-	InboxCursor  *payload.XChatCursor `json:"inboxCursor"`
-	Text         string               `json:"text"`
-	MessageID    string               `json:"messageId"`
-	MediaHash    string               `json:"mediaHash"`
-	KeyVersion   string               `json:"keyVersion"`
-	OK           bool                 `json:"ok"`
+	ID                string                    `json:"id"`
+	Method            string                    `json:"method"`
+	Cookies           map[string]string         `json:"cookies"`
+	PIN               string                    `json:"pin"`
+	Conversation      string                    `json:"conversation"`
+	Cursor            string                    `json:"cursor"`
+	InboxCursor       *payload.XChatCursor      `json:"inboxCursor"`
+	Text              string                    `json:"text"`
+	MessageID         string                    `json:"messageId"`
+	MediaHash         string                    `json:"mediaHash"`
+	KeyVersion        string                    `json:"keyVersion"`
+	AttachmentKeyInfo *crypto.AttachmentKeyInfo `json:"attachmentKeyInfo"`
+	OK                bool                      `json:"ok"`
 }
 type historicalKey struct{}
 
@@ -145,7 +146,11 @@ func (b *bridge) event(ctx context.Context, evt types.TwitterEvent) bool {
 	if id == "" || msg.ConversationID == "" {
 		return false
 	}
-	return b.deliver(ctx, map[string]any{"event": "message", "message": msg, "attachments": msg.MessageData.Attachments, "nativeId": id, "historical": ctx.Value(historicalKey{}) == true, "receivedAt": time.Now().UnixMilli()})
+	var attachmentKey *crypto.AttachmentKeyInfo
+	if len(msg.MessageData.Attachments) > 0 && msg.MessageData.Attachments[0] != nil {
+		attachmentKey = msg.MessageData.Attachments[0].XChatKeyInfo
+	}
+	return b.deliver(ctx, map[string]any{"event": "message", "message": msg, "attachments": msg.MessageData.Attachments, "attachmentKeyInfo": attachmentKey, "nativeId": id, "historical": ctx.Value(historicalKey{}) == true, "receivedAt": time.Now().UnixMilli()})
 }
 func (b *bridge) deliver(ctx context.Context, event map[string]any) bool {
 	eventID := fmt.Sprint(b.eventCounter.Add(1))
@@ -475,7 +480,7 @@ func (b *bridge) handle(r request) {
 			return
 		}
 		var content boundedBuffer
-		_, err = b.client.DownloadXChatMedia(ctx, r.Conversation, r.MediaHash, r.KeyVersion, &content)
+		_, err = b.client.DownloadXChatMedia(ctx, r.Conversation, r.MediaHash, r.KeyVersion, r.AttachmentKeyInfo, &content)
 		if err == nil {
 			result = map[string]any{"data": base64.StdEncoding.EncodeToString(content.Bytes()), "mime": http.DetectContentType(content.Bytes())}
 		}

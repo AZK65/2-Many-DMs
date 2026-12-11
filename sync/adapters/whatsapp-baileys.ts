@@ -11,6 +11,9 @@ import makeWASocket, {
   jidNormalizedUser,
   normalizeMessageContent,
   proto,
+  type WASocket,
+  BufferJSON,
+  decryptMessageNode,
 } from "@whiskeysockets/baileys";
 import { extFromMime, saveMediaStream } from "../media";
 import { downloadWhatsAppMedia, whatsappMediaContent, WhatsAppMediaRecoveryQueue } from "../whatsapp-media-download";
@@ -22,6 +25,8 @@ import { nativeMutationId } from "../../src/lib/message-mutations";
 import { drainWhatsAppEvents } from "../whatsapp-event-buffer";
 import { createWhatsAppReceiveLogger, WhatsAppReceiveHealth } from "../whatsapp-receive-health";
 import { resolveWhatsAppVersion } from "../whatsapp-version";
+import { WhatsAppDecryptionRecovery } from "../whatsapp-decryption-recovery";
+import { makeCompatibleWhatsAppSignalRepository } from "../whatsapp-legacy-group-keys";
 import type {
   Adapter,
   AdapterStatus,
@@ -158,6 +163,10 @@ export class WhatsAppBaileysAdapter implements Adapter {
   private connectedAt = 0;
   private eventFlushTimer?: ReturnType<typeof setInterval>;
   private receiveHealth = new WhatsAppReceiveHealth();
+  private decryptionRecovery: WhatsAppDecryptionRecovery;
+  private decryptionRepairBusy = false;
+  private nextDecryptionRepairAt = 0;
+  private ciphertextNodes = new Map<string, any>();
   private historyRequests = new Map<
     string,
     {
@@ -179,6 +188,7 @@ export class WhatsAppBaileysAdapter implements Adapter {
       (opts.clientId || "default").replace(/[^a-zA-Z0-9_.-]/g, "_")
     );
     this.rawMessages = new DurableRecords(path.join(DATA_DIR, ".local", "whatsapp-messages", (opts.clientId || "default").replace(/[^a-zA-Z0-9_.-]/g, "_")));
+    this.decryptionRecovery = new WhatsAppDecryptionRecovery(path.join(DATA_DIR, ".local", "whatsapp-decryption", (opts.clientId || "default").replace(/[^a-zA-Z0-9_.-]/g, "_")));
   }
 
   getStatus(): AdapterStatus {
@@ -286,6 +296,7 @@ export class WhatsAppBaileysAdapter implements Adapter {
     const sock = makeWASocket({
       version,
       auth: state,
+      makeSignalRepository: makeCompatibleWhatsAppSignalRepository,
       logger: createWhatsAppReceiveLogger(id => {
         if (generation === this.connectionGeneration && !this.stopped) this.receiveHealth.decryptionFailed(id);
       }),
@@ -296,13 +307,19 @@ export class WhatsAppBaileysAdapter implements Adapter {
       markOnlineOnConnect: false,
       getMessage: async key => {
         const cached = this.readMessage(`whatsapp:${jidNormalizedUser(key.remoteJid || "")}:${key.id}`);
-        return cached?.message;
+        return cached?.key?.fromMe === key.fromMe ? cached.message : undefined;
       },
     });
     this.sock = sock;
 
     sock.ws.on("CB:message", (node: any) => {
-      if (generation === this.connectionGeneration && !this.stopped) this.receiveHealth.receive(node);
+      if (generation !== this.connectionGeneration || this.stopped) return;
+      this.receiveHealth.receive(node);
+      if (node.attrs?.id && node.attrs.category !== "peer" && Array.isArray(node.content) && node.content.some((item: any) => item.tag === "enc")) {
+        const bytes = node.content.reduce((n: number, item: any) => n + (item.content?.byteLength || 0), 0);
+        if (bytes <= 256_000) this.ciphertextNodes.set(node.attrs.id, node);
+        while (this.ciphertextNodes.size > 256) this.ciphertextNodes.delete(this.ciphertextNodes.keys().next().value!);
+      }
     });
 
     sock.ev.on("creds.update", () => {
@@ -340,6 +357,12 @@ export class WhatsAppBaileysAdapter implements Adapter {
         clearInterval(this.eventFlushTimer);
         this.eventFlushTimer = setInterval(() => {
           if (this.stopped || generation !== this.connectionGeneration || this.sock !== sock) return;
+          if (Date.now() >= this.nextDecryptionRepairAt) {
+            this.nextDecryptionRepairAt = Date.now() + 5_000;
+            void this.repairOneDecryption(sock, generation).catch(() => {
+              console.warn("[whatsapp:baileys] message recovery deferred; saved retry metadata retained");
+            });
+          }
           try { drainWhatsAppEvents(sock, this.connectedAt); }
           catch { console.error("[whatsapp:baileys] could not release buffered events"); }
         }, 1000);
@@ -409,12 +432,15 @@ export class WhatsAppBaileysAdapter implements Adapter {
       for (const msg of messages) {
         this.receiveHealth.upsert(msg, proto.WebMessageInfo.StubType.CIPHERTEXT);
         try {
-          const im = await this.toInbound(msg, false);
-          if (im && type === "append") im.historical = true;
+          const recovered = this.recoverCiphertext(msg);
+          if (!recovered) continue;
+          const im = await this.toInbound(recovered, false);
+          if (im && (type === "append" || recovered !== msg)) im.historical = true;
           if (im && this.onMessage) {
             await this.onMessage(im);
             this.lastMessageSavedAt = Date.now();
           }
+          this.settleDecryption(recovered);
         } catch (e) {
           console.error("[whatsapp:baileys] message handler error:", e);
         }
@@ -481,7 +507,9 @@ export class WhatsAppBaileysAdapter implements Adapter {
       for (const msg of messages || []) {
         this.receiveHealth.upsert(msg, proto.WebMessageInfo.StubType.CIPHERTEXT);
         try {
-          const im = await this.toInbound(msg, false);
+          const recovered = this.recoverCiphertext(msg);
+          if (!recovered) continue;
+          const im = await this.toInbound(recovered, false);
           if (
             im &&
             this.onMessage &&
@@ -492,6 +520,7 @@ export class WhatsAppBaileysAdapter implements Adapter {
             await this.onMessage(im);
             count++;
           }
+          this.settleDecryption(recovered);
         } catch {
           /* skip unreadable history item */
         }
@@ -533,6 +562,63 @@ export class WhatsAppBaileysAdapter implements Adapter {
     return saved ? proto.WebMessageInfo.decode(Buffer.from(saved, "base64")) : undefined;
   }
 
+  private recoverCiphertext(message: any): any {
+    if (message.messageStubType !== proto.WebMessageInfo.StubType.CIPHERTEXT) return message;
+    this.decryptionRecovery.failed(message, this.ciphertextNodes.get(message.key?.id));
+    this.ciphertextNodes.delete(message.key?.id);
+    return this.decryptionRecovery.cached(message, key => this.readMessage(key));
+  }
+
+  private async repairOneDecryption(sock: WASocket, generation: number) {
+    if (this.decryptionRepairBusy || this.stopped || generation !== this.connectionGeneration || this.sock !== sock || !sock.ws.isOpen) return;
+    const gap = this.decryptionRecovery.next();
+    if (!gap) return;
+    this.decryptionRepairBusy = true;
+    this.decryptionRecovery.attempted(gap);
+    try {
+      let cached = this.decryptionRecovery.cached({ key: gap.key }, key => this.readMessage(key));
+      if (!cached && gap.wire && sock.user?.id) {
+        try {
+          const decoded = decryptMessageNode(JSON.parse(gap.wire, BufferJSON.reviver), sock.user.id,
+            sock.user.lid || "", sock.signalRepository, createWhatsAppReceiveLogger(() => {}) as any);
+          await decoded.decrypt();
+          if (decoded.fullMessage.messageStubType !== proto.WebMessageInfo.StubType.CIPHERTEXT) {
+            cached = this.decryptionRecovery.cached({ key: gap.key }, () => decoded.fullMessage);
+          }
+        } catch { /* Fall back to the linked phone when local ciphertext cannot be read. */ }
+      }
+      if (cached) {
+        const im = await this.toInbound(cached, false);
+        if (im && this.onMessage) {
+          im.historical = true;
+          await this.onMessage(im);
+          this.lastMessageSavedAt = Date.now();
+        }
+        this.settleDecryption(cached);
+      } else {
+        // Protocol recovery only: request an original copy, never send stored
+        // text as a new message. A group retry can refresh its missing sender key.
+        const retryNode = this.decryptionRecovery.groupRetryNode(gap);
+        if (retryNode) this.decryptionRecovery.senderRetried(gap);
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            retryNode ? sock.sendRetryRequest(retryNode, true) :
+              sock.requestPlaceholderResend(gap.key, { key: gap.key, messageTimestamp: gap.timestamp }),
+            new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("Phone message recovery timed out")), 20_000); }),
+          ]);
+        } finally { clearTimeout(timer); }
+      }
+    } finally { this.decryptionRepairBusy = false; }
+  }
+
+  private settleDecryption(message: any) {
+    if (!message.message) return;
+    this.ciphertextNodes?.delete(message.key?.id);
+    this.decryptionRecovery.resolved(message);
+    if (message.key?.id) this.receiveHealth.decryptionRecovered(message.key.id);
+  }
+
   private rememberMessage(key: string, message: any): void {
     this.messageCache.set(key, message);
     this.rawMessages.put(key, Buffer.from(proto.WebMessageInfo.encode(message).finish()).toString("base64"));
@@ -545,7 +631,7 @@ export class WhatsAppBaileysAdapter implements Adapter {
       automatic,
       download: (current, signal) => {
         const {content, type} = whatsappMediaContent(current);
-        return downloadContentFromMessage(content, type === "file" ? "document" : type, {options: {timeout: 60_000, signal}});
+        return downloadContentFromMessage(content, type === "file" ? "document" : type, {options: {signal: AbortSignal.any([signal, AbortSignal.timeout(60_000)])}});
       },
       refresh: current => this.sock!.updateMediaMessage(current),
       remember: current => this.rememberMessage(key, current),
@@ -1094,7 +1180,7 @@ export class WhatsAppBaileysAdapter implements Adapter {
     const fresh = await sock.groupMetadata(res.id).catch(() => res);
     const memberIds = new Set(
       (fresh.participants || []).flatMap((participant) =>
-        [participant.id, participant.jid, participant.lid]
+        [participant.id, participant.phoneNumber, participant.lid]
           .filter((value): value is string => !!value)
           .map((value) => jidNormalizedUser(value))
       )
@@ -1207,9 +1293,9 @@ export class WhatsAppBaileysAdapter implements Adapter {
       if (context?.groupExternalId?.endsWith("@g.us")) {
         try {
           const metadata = await this.sock!.groupMetadata(context.groupExternalId);
-          const member = metadata.participants.find(member => [member.id, member.lid, member.jid]
+          const member = metadata.participants.find(member => [member.id, member.lid, member.phoneNumber]
             .some(id => id && jidNormalizedUser(id) === chatExternalId));
-          for (const id of [member?.id, member?.lid, member?.jid]) {
+          for (const id of [member?.id, member?.lid, member?.phoneNumber]) {
             if (id && /@(lid|s\.whatsapp\.net|c\.us)$/.test(id)) aliases.add(jidNormalizedUser(id));
           }
         } catch { /* Exact LID remains messageable when metadata is unavailable. */ }

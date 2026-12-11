@@ -6,7 +6,7 @@ toolchain go1.27.4
 
 require (
 	github.com/rs/zerolog v1.35.1
-	go.mau.fi/mautrix-twitter v0.0.0-20261126115442-0528b9d44f96
+	go.mau.fi/mautrix-twitter v0.2609.1-0.20261201164308-80fdd9816365
 )
 
 require (

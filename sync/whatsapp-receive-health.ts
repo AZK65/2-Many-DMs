@@ -4,6 +4,7 @@
  * hide an older stuck incoming message. */
 export class WhatsAppReceiveHealth {
   private pending = new Map<string, number>();
+  private offline = new Set<string>();
   private completed = new Map<string, number>();
   private failed = new Set<string>();
   private wireCount = 0;
@@ -16,12 +17,15 @@ export class WhatsAppReceiveHealth {
   private lastInboundAt?: number;
   constructor(private now: () => number = Date.now, private stallMs = 90_000) {}
 
-  receive(node: { attrs?: { id?: string }; content?: unknown }) {
+  receive(node: { attrs?: { id?: string; category?: string; offline?: string }; content?: unknown }) {
     const id = node.attrs?.id;
     if (!id || !Array.isArray(node.content)) return;
     const encrypted = node.content.filter(item => item?.tag === "enc");
     if (!encrypted.length) return;
     this.wireCount++; this.lastWireAt = this.now();
+    // Phone-to-companion protocol responses can fan out into different message
+    // IDs or produce no user message at all. They are not stuck chat deliveries.
+    if (node.attrs?.category === "peer") return;
     // Baileys intentionally ignores msmsg; do not reconnect indefinitely over
     // a format which cannot be repaired by opening a different socket.
     if (encrypted.some(item => item.attrs?.type === "msmsg")) { this.unsupportedCount++; return; }
@@ -29,23 +33,28 @@ export class WhatsAppReceiveHealth {
     this.prune();
     // Keep the oldest deadline even during a flood; dropping it would conceal
     // a blocked queue behind newly received frames.
-    if (this.pending.size < 2000 && !this.pending.has(id) && !this.completed.has(id)) this.pending.set(id, this.now());
+    if (this.pending.size < 2000 && !this.pending.has(id) && !this.completed.has(id)) {
+      this.pending.set(id, this.now());
+      if (node.attrs?.offline !== undefined) this.offline.add(id);
+    }
   }
 
   decryptionFailed(id: string) {
     // Baileys handles retries itself. Some rejected/duplicate ciphertext is
     // acknowledged without an upsert, so it must not cause a reconnect loop.
-    this.pending.delete(id);
+    this.pending.delete(id); this.offline.delete(id);
     this.completed.set(id, this.now());
     if (!this.failed.has(id)) this.decryptFailureCount++;
     this.failed.add(id);
     this.prune();
   }
 
+  decryptionRecovered(id: string) { this.failed.delete(id); }
+
   upsert(message: { key?: { id?: string | null; fromMe?: boolean | null } | null; message?: unknown; messageStubType?: number | null }, ciphertextStub: number) {
     const id = message.key?.id;
     if (!id) return;
-    this.pending.delete(id);
+    this.pending.delete(id); this.offline.delete(id);
     this.completed.set(id, this.now());
     this.upsertCount++; this.lastUpsertAt = this.now();
     if (message.messageStubType === ciphertextStub) this.decryptionFailed(id);
@@ -70,7 +79,10 @@ export class WhatsAppReceiveHealth {
     return { wireCount: this.wireCount, upsertCount: this.upsertCount, inboundCount: this.inboundCount,
       unsupportedCount: this.unsupportedCount, decryptFailureCount: this.decryptFailureCount,
       recentUnresolvedDecryptions: this.failed.size,
-      pendingCount: this.pending.size, oldestPendingAgeMs, stalled: oldestPendingAgeMs >= this.stallMs,
+      pendingCount: this.pending.size, oldestPendingAgeMs,
+      // Offline catch-up can contain hundreds of packets. Keep the shorter
+      // live-message deadline without restarting a progressing history import.
+      stalled: [...this.pending].some(([id, at]) => this.now() - at >= (this.offline.has(id) ? Math.max(this.stallMs, 10 * 60_000) : this.stallMs)),
       lastWireAt: this.lastWireAt, lastUpsertAt: this.lastUpsertAt, lastInboundAt: this.lastInboundAt };
   }
 }

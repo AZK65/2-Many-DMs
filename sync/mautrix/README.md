@@ -1,7 +1,7 @@
 # X Chat connector (beta)
 
 This optional connector uses the `twittermeow` and `juiceboxgo` libraries from
-mautrix-twitter at commit `0528b9d44f96e1a0fe1561dbc7666ce3898f5397`.
+mautrix-twitter at commit `80fdd981636536b9023b3919c859f90585f86df1`.
 It does not require a Matrix homeserver. The existing browser connector remains
 the default until the connector is explicitly enabled.
 

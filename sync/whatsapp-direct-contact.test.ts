@@ -9,8 +9,8 @@ function adapterWith(participant = "39548193095901@lid") {
   state.readMessage = () => ({ key: {participant}, pushName:"Léo" });
   state.sock = { ws: {isOpen:true}, profilePictureUrl: async () => undefined,
     groupMetadata: async () => ({participants:[
-      {id:"39548193095901@lid",lid:"39548193095901@lid",jid:"123456789@s.whatsapp.net"},
-      {id:"999@lid",jid:"999999999@s.whatsapp.net"},
+      {id:"39548193095901@lid",lid:"39548193095901@lid",phoneNumber:"123456789@s.whatsapp.net"},
+      {id:"999@lid",phoneNumber:"999999999@s.whatsapp.net"},
     ]}) };
   return adapter;
 }

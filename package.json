@@ -37,7 +37,7 @@
   "dependencies": {
     "@modelcontextprotocol/server": "^2.4.0",
     "@prisma/client": "^5.18.0",
-    "@whiskeysockets/baileys": "^6.7.23",
+    "@whiskeysockets/baileys": "7.2.0",
     "dictionary-en": "^4.0.0",
     "dictionary-fr": "^3.0.0",
     "dotenv": "^17.4.2",
@@ -58,10 +58,10 @@
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "skullet": "^0.0.3",
+    "teleproto": "^1.232.1",
     "whatsapp-web.js": "github:timothydillan/whatsapp-web.js#fix/duplicate-events-and-bindings",
     "ws": "^8.21.0",
-    "zod": "^4.6.7",
-    "teleproto": "^1.232.1"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^20.14.12",

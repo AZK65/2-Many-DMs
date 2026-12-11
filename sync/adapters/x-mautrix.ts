@@ -206,7 +206,7 @@ export class XMautrixAdapter implements Adapter {
     // Attachments must never hold up live-text acknowledgement or a send.
     if (info?.media_hash_key && !this.mediaQueue.has(id) && this.mediaQueue.size < 100) {
       this.mediaQueue.set(id, async () => {
-        const result = await this.rpc.request<{ data: string; mime: string }>("media", { conversation: xMautrixConversationId(chat), mediaHash: info.media_hash_key, keyVersion: m.conversation_key_version || m.message_data?.conversation_key_version });
+        const result = await this.rpc.request<{ data: string; mime: string }>("media", { conversation: xMautrixConversationId(chat), mediaHash: info.media_hash_key, keyVersion: m.conversation_key_version || m.message_data?.conversation_key_version, attachmentKeyInfo: event.attachmentKeyInfo });
         if (this.stopped) return;
         const bytes = Buffer.from(result.data, "base64");
         if (!bytes.length || bytes.length > 25 * 1024 * 1024) throw new Error("Invalid attachment size");

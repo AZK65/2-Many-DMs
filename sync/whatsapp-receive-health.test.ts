@@ -60,6 +60,7 @@ test("Baileys decryption rejection is settled without an upsert or reconnect loo
   health.receive(node);
   const logger = createWhatsAppReceiveLogger(id => health.decryptionFailed(id));
   const decoded = decryptMessageNode(node, "222@s.whatsapp.net", "", {
+    lidMapping: { getLIDForPN: async () => undefined },
     decryptMessage: async () => { throw Error("Key used already or never filled"); },
   } as any, logger as any);
   await decoded.decrypt();
@@ -93,4 +94,27 @@ test("bounded tracking retains the oldest stalled frame during a flood", () => {
   assert.equal(health.snapshot().stalled, true);
   health.upsert({ key: { id: "oldest" }, message: {} }, 2);
   assert.equal(health.snapshot().stalled, false);
+});
+
+test("phone protocol responses do not masquerade as missing chat deliveries", () => {
+  let now = 1;
+  const health = new WhatsAppReceiveHealth(() => now);
+  health.receive({ ...frame("peer-response"), attrs: { id: "peer-response", category: "peer" } });
+  now += 999_999;
+  assert.equal(health.snapshot().pendingCount, 0);
+  assert.equal(health.snapshot().stalled, false);
+});
+test("offline catch-up gets a bounded recovery window while live delivery retains its deadline", () => {
+  let now = 1;
+  const health = new WhatsAppReceiveHealth(() => now);
+  health.receive({ ...frame("offline"), attrs: { id: "offline", offline: "1" } });
+  now += 90_001;
+  assert.equal(health.snapshot().stalled, false);
+  health.receive(frame("live"));
+  now += 90_001;
+  assert.equal(health.snapshot().stalled, true);
+  health.upsert({ key: { id: "live" }, message: {} }, 2);
+  assert.equal(health.snapshot().stalled, false);
+  now += 10 * 60_000;
+  assert.equal(health.snapshot().stalled, true, "an abandoned offline queue still recovers");
 });

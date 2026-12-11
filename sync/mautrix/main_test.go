@@ -161,3 +161,52 @@ func TestMediaSizeBound(t *testing.T) {
 		t.Fatal("oversized attachment accepted")
 	}
 }
+
+func TestVersionOneEncryptionAndAttachmentIdentity(t *testing.T) {
+	sender, id, text := "123", "message-uuid", "synthetic message"
+	version := int16(1)
+	evt := &payload.MessageEvent{SenderId: &sender, MessageId: &id}
+	mce := &payload.MessageCreateEvent{ContentsEncryptionVersion: &version}
+	if !crypto.SupportsContentsEncryption(mce) {
+		t.Fatal("per-message encryption is unsupported")
+	}
+	key, err := crypto.MessageContentsKey(make([]byte, 32), evt, mce)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encrypted, err := crypto.EncryptMessageEntryContentsRaw(&payload.MessageEntryContents{Message: &payload.MessageContents{MessageText: &text}}, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decrypted, err := crypto.DecryptMessageEntryContentsBytes(encrypted, key)
+	if err != nil || decrypted.Message == nil || *decrypted.Message.MessageText != text {
+		t.Fatal("per-message round trip failed")
+	}
+	other := "different-message"
+	otherKey, _ := crypto.MessageContentsKey(make([]byte, 32), &payload.MessageEvent{SenderId: &sender, MessageId: &other}, mce)
+	if _, err = crypto.DecryptMessageEntryContentsBytes(encrypted, otherKey); err == nil {
+		t.Fatal("wrong message identity decrypted content")
+	}
+	info := &crypto.AttachmentKeyInfo{SenderID: sender, MessageID: id, AttachmentID: "attachment"}
+	output := eventWriter{make(chan map[string]any, 1)}
+	b := &bridge{output: output}
+	result := make(chan bool, 1)
+	go func() {
+		result <- b.event(context.Background(), &types.Message{ID: "900", ConversationID: "1:2", MessageData: types.MessageData{Attachments: []*types.Attachment{{XChatKeyInfo: info}}}})
+	}()
+	emitted := <-output.emitted
+	raw, _ := json.Marshal(emitted["attachmentKeyInfo"])
+	var parsed crypto.AttachmentKeyInfo
+	if json.Unmarshal(raw, &parsed) != nil || parsed != *info {
+		t.Fatal("media key identity lost crossing bridge")
+	}
+	ack, _ := b.acknowledgements.Load(emitted["eventId"])
+	ack.(chan bool) <- true
+	if !<-result {
+		t.Fatal("message was not acknowledged")
+	}
+	version = 2
+	if crypto.SupportsContentsEncryption(mce) {
+		t.Fatal("unknown encryption must not be marked complete")
+	}
+}

@@ -7,8 +7,8 @@ const valid = (value: unknown): value is Version => Array.isArray(value) && valu
 // Repository constants can lag a WhatsApp rollout (or the repository URL can
 // disappear). Ask WhatsApp itself first, with bounded lookups and a fallback.
 export async function resolveWhatsAppVersion(lastWorking?: Version, lookups: [Lookup, Lookup] = [
-  () => fetchLatestWaWebVersion({ timeout: 8_000 }),
-  () => fetchLatestBaileysVersion({ timeout: 8_000 }),
+  () => fetchLatestWaWebVersion({ signal: AbortSignal.timeout(8_000) }),
+  () => fetchLatestBaileysVersion({ signal: AbortSignal.timeout(8_000) }),
 ]) {
   let bundled: Version | undefined;
   for (const [index, lookup] of lookups.entries()) {
