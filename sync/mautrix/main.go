@@ -105,7 +105,7 @@ type bridge struct {
 	acknowledgements sync.Map
 }
 
-// Inspect only known lifecycle messages. Never forward raw upstream logs,
+// Inspect only known lifecycle/request signals. Never forward raw upstream logs,
 // which may include message content, URLs, cookies, or key material.
 type healthLog struct{ b *bridge }
 
@@ -117,6 +117,11 @@ func (l healthLog) Write(p []byte) (int, error) {
 	if v.Message == "XChat websocket disconnected, will reconnect" {
 		l.b.ready.Store(false)
 		l.b.emit(map[string]any{"event": "connection", "ready": false})
+	}
+	if v.Message == "Message request info changed, polling REST updates now" {
+		// The pinned upstream exposes this instruction only through its internal
+		// legacy poller. Wake our XChat request feed without forwarding log data.
+		l.b.emit(map[string]any{"event": "requests_changed"})
 	}
 	return len(p), nil
 }
@@ -311,7 +316,7 @@ func (b *bridge) handle(r request) {
 			return
 		}
 		b.keys = newKeys()
-		b.client = twittermeow.NewClient(cookies.NewCookies(r.Cookies), b.keys, zerolog.New(healthLog{b}).Level(zerolog.InfoLevel))
+		b.client = twittermeow.NewClient(cookies.NewCookies(r.Cookies), b.keys, zerolog.New(healthLog{b}).Level(zerolog.DebugLevel))
 		b.client.SetXChatEventHandler(b.event)
 		b.client.SetXChatConnectHandler(func(_ context.Context, _ twittermeow.XChatLiveDrain) error {
 			b.ready.Store(true)

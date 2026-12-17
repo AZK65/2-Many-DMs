@@ -513,3 +513,80 @@ test("a repeated request cursor is not accepted as successful progress", async t
   assert.equal((f.adapter as any).requestsCursor, "same");
   assert.equal(f.adapter.getStatus().sync?.requests?.error, "connector_error");
 });
+
+test("a live request signal fetches immediately while an older request page is blocked", async t => {
+  const older = deferred<any>();
+  let latestCalls = 0;
+  const f = await fixture(t, async () => ({ cursor: "", hasMore: false, count: 0 }), async args => {
+    if (args.cursor) return older.promise;
+    latestCalls++;
+    return { cursor: "older-1", hasMore: true, count: 10, total: 20 };
+  });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const backfill = (f.adapter as any).refreshRequests(false);
+  await f.emit({ event: "requests_changed" });
+  t.mock.timers.tick(0);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(latestCalls, 2, "a push must not wait for the minute poll or older request page");
+  assert.ok(f.adapter.getStatus().sync?.requests?.lastSignalAt);
+  older.resolve({ cursor: "older-2", hasMore: true, count: 10, total: 20 }); await backfill;
+  assert.equal((f.adapter as any).requestsCursor, "older-2");
+});
+
+test("request signal bursts coalesce and a signal during a fetch is retained", async t => {
+  const active = deferred<any>();
+  let calls = 0;
+  const page = { cursor: "", hasMore: false, count: 0, total: 0 };
+  const f = await fixture(t, undefined, async () => ++calls === 2 ? active.promise : page);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  for (let i = 0; i < 20; i++) await f.emit({ event: "requests_changed" });
+  t.mock.timers.tick(0);
+  assert.equal(calls, 2);
+  for (let i = 0; i < 20; i++) await f.emit({ event: "requests_changed" });
+  active.resolve(page);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  t.mock.timers.tick(999); assert.equal(calls, 2);
+  t.mock.timers.tick(1);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(calls, 3, "keep one follow-up, not twenty overlapping requests");
+  t.mock.timers.tick(1000); assert.equal(calls, 3);
+});
+
+test("request pushes respect cooldown and resume once it expires; stop cancels pending wakes", async t => {
+  let calls = 0;
+  const f = await fixture(t, undefined, async () => {
+    calls++;
+    if (calls === 2) throw new MautrixError("rate_limited", "requests");
+    return { cursor: "", hasMore: false, count: 0, total: 0 };
+  });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  await f.emit({ event: "requests_changed" }); t.mock.timers.tick(0);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  for (let i = 0; i < 20; i++) await f.emit({ event: "requests_changed" });
+  t.mock.timers.tick(59_999); assert.equal(calls, 2);
+  t.mock.timers.tick(1);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(calls, 3);
+  await f.emit({ event: "requests_changed" });
+  await f.adapter.stop(); t.mock.timers.tick(1000);
+  assert.equal(calls, 3);
+});
+
+test("a successful concurrent request page cannot erase another page's cooldown", async t => {
+  const older = deferred<any>();
+  const latest = deferred<any>();
+  let calls = 0;
+  const f = await fixture(t, undefined, async args => {
+    if (++calls === 1) return { cursor: "older", hasMore: true, count: 10, total: 20 };
+    return args.cursor ? older.promise : latest.promise;
+  });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const background = (f.adapter as any).refreshRequests(false);
+  const foreground = (f.adapter as any).refreshRequests(true);
+  older.reject(new MautrixError("rate_limited", "requests")); await assert.rejects(background);
+  latest.resolve({ cursor: "older", hasMore: true, count: 10, total: 20 }); await foreground;
+  assert.ok(f.adapter.getStatus().sync!.requests!.retryAt! > Date.now());
+});

@@ -72,11 +72,19 @@ Checks: `node --import tsx --test sync/x-mautrix.test.ts`,
 `go test -race ./...` in this directory, and the repository TypeScript check.
 
 Message requests use XChat's separate `GetMessageRequestsPageQuery` feed. The
-connector loads its newest page on unlock and checks it about once per minute.
+connector loads its newest page on unlock and immediately fetches it when X sends
+`MessageRequestInfoInstruction` over the live socket. Reconnects also trigger a
+fresh check. A one-minute poll is only a backup for missed signals.
 Older request pages resume independently at a bounded pace; normal chat history
 cannot hold this feed behind its queue. Request senders are resolved by native
 user IDs, and request messages keep their native IDs and Requests category.
 The bridge requires durable message acknowledgements before advancing a page.
-Request cooldowns and older-page progress survive restarts. Reading requests does
-not accept them or mark them read on X. This feed polls; it is not an instant-push
-guarantee, and platform cooldowns can extend the interval.
+The newest request fetch has its own lane, so an older request page cannot delay
+it. Signal bursts coalesce, with at most one new signal-driven fetch per second;
+a signal during a fetch or cooldown is retained. Request cooldowns and older-page
+progress survive restarts. Reading requests does not accept them or mark them
+read on X. Delivery still depends on X sending the signal and answering the content fetch;
+platform cooldowns are respected. The upstream instruction is translated through
+an allowlisted internal log message; no raw upstream log fields are forwarded.
+A regression test feeds the actual Thrift instruction through the pinned library
+to verify that this wake-up stays connected across library upgrades.

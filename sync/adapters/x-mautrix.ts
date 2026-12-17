@@ -53,6 +53,13 @@ export class XMautrixAdapter implements Adapter {
   private requestsScanAt = 0;
   private requestsTotal?: number;
   private requestsInFlight?: Promise<void>;
+  private requestsOlderInFlight?: Promise<void>;
+  private requestsWakePending = false;
+  private requestsWakeTimer?: NodeJS.Timeout;
+  private requestsWakeAt = 0;
+  private requestsWakeNotBefore = 0;
+  private requestsLastSignalAt = 0;
+  private requestsFailureVersion = 0;
   private requestsTimer?: NodeJS.Timeout;
   private mediaQueue = new Map<string, () => Promise<void>>();
   private mediaRunning = 0;
@@ -142,7 +149,19 @@ export class XMautrixAdapter implements Adapter {
   }
   private async receive(event: MautrixEvent) {
     if (this.stopped) throw new Error("Connector stopped");
-    if (event.event === "connection") { this.state = event.ready ? "ready" : "starting"; return; }
+    if (event.event === "connection") {
+      this.state = event.ready ? "ready" : "starting";
+      if (event.ready && this.unlockState.state === "unlocked") {
+        this.requestsWakePending = true; this.scheduleRequestsWake();
+      }
+      return;
+    }
+    if (event.event === "requests_changed") {
+      this.requestsLastSignalAt = Date.now();
+      this.requestsWakePending = true;
+      this.scheduleRequestsWake();
+      return;
+    }
     if (event.event === "unsupported") {
       const chat = xBrowserConversationId(event.conversationId || "");
       const sequence = String(event.sequenceId || "");
@@ -246,15 +265,36 @@ export class XMautrixAdapter implements Adapter {
     if (this.stopped || this.inboxBusy || Date.now() < this.retryAt) throw new Error("X is busy or waiting for the platform");
     await Promise.all([this.refreshInbox(), this.refreshRequests()]);
   }
-  /** Poll the newest requests independently of the resumable older request scan. */
+  /** X pushes a lightweight request-change signal, then we fetch its contents.
+   * Coalesce bursts and retain a signal received during a fetch or cooldown. */
+  private scheduleRequestsWake() {
+    if (this.stopped || this.state !== "ready" || !this.requestsWakePending || this.requestsInFlight) return;
+    const due = Math.max(Date.now(), this.requestsRetryAt, this.requestsWakeNotBefore);
+    if (this.requestsWakeTimer && this.requestsWakeAt <= due) return;
+    clearTimeout(this.requestsWakeTimer);
+    this.requestsWakeAt = due;
+    this.requestsWakeTimer = setTimeout(() => {
+      this.requestsWakeTimer = undefined;
+      if (this.stopped || this.state !== "ready" || this.requestsInFlight) return;
+      if (Date.now() < this.requestsRetryAt) { this.scheduleRequestsWake(); return; }
+      this.requestsWakePending = false;
+      this.requestsWakeNotBefore = Date.now() + 1000;
+      void this.refreshRequests().catch(() => {
+        this.requestsWakePending = true;
+      }).finally(() => this.scheduleRequestsWake());
+    }, Math.max(0, due - Date.now()));
+  }
+  /** Newest requests have their own lane; old request pages cannot delay a push. */
   private refreshRequests(forceLatest = true): Promise<void> {
-    if (this.requestsInFlight) return this.requestsInFlight;
     if (this.stopped || this.state !== "ready") return Promise.resolve();
-    if (Date.now() < this.requestsRetryAt) return Promise.reject(new MautrixError(this.requestsError || "connector_error", "requests"));
     const latest = forceLatest || !this.requestsCheckedAt || Date.now() - this.requestsCheckedAt >= 60_000;
+    const existing = latest ? this.requestsInFlight : this.requestsOlderInFlight;
+    if (existing) return existing;
+    if (Date.now() < this.requestsRetryAt) return Promise.reject(new MautrixError(this.requestsError || "connector_error", "requests"));
     if (!latest && !this.requestsCursor) return Promise.resolve();
     const cursor = latest ? "" : this.requestsCursor;
-    this.requestsInFlight = (async () => {
+    const failureVersion = this.requestsFailureVersion;
+    const request = (async () => {
       try {
         // The bridge acknowledges each message only after durable storage.
         const page = await this.rpc.request<RequestResult>("requests", { cursor, historical: !latest });
@@ -278,17 +318,27 @@ export class XMautrixAdapter implements Adapter {
           }
         } else this.requestsCursor = page.hasMore ? page.cursor : "";
         this.requestsTotal = page.total;
-        this.requestsRetryAt = 0; this.requestsFailures = 0; this.requestsError = undefined;
+        // A concurrent page may have been rate-limited while this one succeeded.
+        if (failureVersion === this.requestsFailureVersion) {
+          this.requestsRetryAt = 0; this.requestsFailures = 0; this.requestsError = undefined;
+        }
         this.save(); this.scheduleHistory();
       } catch (error) {
+        this.requestsFailureVersion++;
         this.requestsError = error instanceof MautrixError ? error.code : "connector_error";
         this.requestsFailures = Math.min(5, this.requestsFailures + 1);
         this.requestsRetryAt = Date.now() + Math.min(15 * 60_000, 60_000 * 2 ** (this.requestsFailures - 1));
         this.save();
         throw error;
       }
-    })().finally(() => { this.requestsInFlight = undefined; });
-    return this.requestsInFlight;
+    })().finally(() => {
+      if (latest) this.requestsInFlight = undefined;
+      else this.requestsOlderInFlight = undefined;
+      this.scheduleRequestsWake();
+    });
+    if (latest) this.requestsInFlight = request;
+    else this.requestsOlderInFlight = request;
+    return request;
   }
   private async refreshInbox() {
     if (this.inboxBusy || this.stopped || Date.now() < this.retryAt) return;
@@ -441,7 +491,7 @@ export class XMautrixAdapter implements Adapter {
   getStatus(): AdapterStatus {
     return { platform: "x", state: this.state, unlock: this.unlockState, detail: "X Chat · Mautrix connector",
       sync: { lastCheckedAt: this.checkedAt || undefined, lastMessageAt: this.lastMessageAt || undefined, pendingChats: this.jobs.size,
-        requests: { lastCheckedAt: this.requestsCheckedAt || undefined, retryAt: this.requestsRetryAt || undefined, error: this.requestsError, total: this.requestsTotal, restoring: Boolean(this.requestsCursor) },
+        requests: { lastSignalAt: this.requestsLastSignalAt || undefined, lastCheckedAt: this.requestsCheckedAt || undefined, retryAt: this.requestsRetryAt || undefined, error: this.requestsError, total: this.requestsTotal, restoring: Boolean(this.requestsCursor) },
         history: this.checkedAt ? { recentReady: this.completed.size + [...this.jobs.values()].filter(j => !j.recent).length,
           recentPending: [...this.jobs.values()].filter(j => j.recent).length,
           olderPending: [...this.jobs.values()].filter(j => !j.recent).length,
@@ -450,5 +500,5 @@ export class XMautrixAdapter implements Adapter {
         blockedChats: [...this.jobs.values()].filter(j => (j.retryAt || 0) > Date.now()).length, retryAt: this.retryAt || undefined, retryReason: this.retryAt > Date.now() ? "rate_limited" : undefined,
         chats: [...this.jobs].map(([externalId, job]) => ({ externalId, phase: job.recent ? "recent" : "older", state: job.retryAt && job.retryAt > Date.now() ? "blocked" : "queued", retryAt: job.retryAt })) } };
   }
-  async stop() { this.stopped = true; this.state = "disconnected"; this.mediaQueue.clear(); clearTimeout(this.timer); clearTimeout(this.recentTimer); clearInterval(this.inboxTimer); clearInterval(this.requestsTimer); await this.rpc.stop(); }
+  async stop() { this.stopped = true; this.state = "disconnected"; this.mediaQueue.clear(); clearTimeout(this.timer); clearTimeout(this.recentTimer); clearInterval(this.inboxTimer); clearInterval(this.requestsTimer); clearTimeout(this.requestsWakeTimer); await this.rpc.stop(); }
 }
