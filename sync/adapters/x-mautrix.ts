@@ -11,6 +11,7 @@ import { isXPlaceholderIdentity, xProfileAvatar } from "../x-contact-identity";
 type Job = { cursor: string; recent: boolean; retryAt?: number; attempts?: number; lastMessageAt?: number };
 type InboxResult = { cursor?: { cursor_id?: string; graph_snapshot_id?: string; pull_finished?: boolean }; maxSequence?: string; messageCursor?: { max_local_sequence_id?: string; pull_finished?: boolean } };
 type HistoryResult = { cursor: string; hasMore: boolean; count: number };
+type RequestResult = { cursor: string; hasMore: boolean; count: number; total: number; latest?: { conversation: string; timestamp: number }[] };
 type Participant = { rest_id?: string; result?: { rest_id?: string; core?: { name?: string; screen_name?: string }; avatar?: { image_url?: string } } };
 type Conversation = { conversation_id: string; group_metadata?: { group_name?: string }; participants_results?: Participant[]; group_members_results?: Participant[]; group_admins_results?: Participant[]; group_removed_users?: Participant[] };
 function members(conversation?: Conversation): Participant[] {
@@ -44,6 +45,15 @@ export class XMautrixAdapter implements Adapter {
   private unsupportedEvents = new Map<string, string>();
   private hasUnsupported(chat: string) { return [...this.unsupportedEvents.values()].includes(chat); }
   private savedContacts = new Map<string, { name: string; handle: string; isGroup: boolean; inboxCategory: "general" | "spam" }>();
+  private requestsCursor = "";
+  private requestsCheckedAt = 0;
+  private requestsRetryAt = 0;
+  private requestsFailures = 0;
+  private requestsError?: string;
+  private requestsScanAt = 0;
+  private requestsTotal?: number;
+  private requestsInFlight?: Promise<void>;
+  private requestsTimer?: NodeJS.Timeout;
   private mediaQueue = new Map<string, () => Promise<void>>();
   private mediaRunning = 0;
   private urgent = new Set<string>();
@@ -78,12 +88,12 @@ export class XMautrixAdapter implements Adapter {
   }
   private save() {
     fs.mkdirSync(path.dirname(this.checkpoint), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(this.checkpoint + ".tmp", JSON.stringify({ version: 1, jobs: [...this.jobs], completed: [...this.completed], unsupportedEvents: [...this.unsupportedEvents], continuation: this.inboxContinuation, sequence: this.lastInboxSequence, pagesFetched: this.pagesFetched, lastProgressAt: this.lastProgressAt, retryAt: this.retryAt, rateLimitLevel: this.rateLimitLevel }), { mode: 0o600 });
+    fs.writeFileSync(this.checkpoint + ".tmp", JSON.stringify({ version: 1, jobs: [...this.jobs], completed: [...this.completed], unsupportedEvents: [...this.unsupportedEvents], continuation: this.inboxContinuation, sequence: this.lastInboxSequence, pagesFetched: this.pagesFetched, lastProgressAt: this.lastProgressAt, retryAt: this.retryAt, rateLimitLevel: this.rateLimitLevel, requests: { cursor: this.requestsCursor, scanAt: this.requestsScanAt, retryAt: this.requestsRetryAt, failures: this.requestsFailures, error: this.requestsError } }), { mode: 0o600 });
     fs.renameSync(this.checkpoint + ".tmp", this.checkpoint);
   }
   async start(onMessage: (message: InboundMessage) => Promise<void>) {
     this.onMessage = onMessage;
-    try { const saved = JSON.parse(fs.readFileSync(this.checkpoint, "utf8")); if (saved.version === 1) { this.jobs = new Map(saved.jobs); this.completed = new Set(saved.completed || []); this.unsupportedEvents = new Map(saved.unsupportedEvents || []); this.inboxContinuation = saved.continuation; this.lastInboxSequence = saved.sequence || ""; this.pagesFetched = saved.pagesFetched || 0; this.lastProgressAt = saved.lastProgressAt || 0; this.retryAt = Number(saved.retryAt) || 0; this.rateLimitLevel = Math.max(0, Math.min(5, Number(saved.rateLimitLevel) || 0)); } } catch {}
+    try { const saved = JSON.parse(fs.readFileSync(this.checkpoint, "utf8")); if (saved.version === 1) { this.jobs = new Map(saved.jobs); this.completed = new Set(saved.completed || []); this.unsupportedEvents = new Map(saved.unsupportedEvents || []); this.inboxContinuation = saved.continuation; this.lastInboxSequence = saved.sequence || ""; this.pagesFetched = saved.pagesFetched || 0; this.lastProgressAt = saved.lastProgressAt || 0; this.retryAt = Number(saved.retryAt) || 0; this.rateLimitLevel = Math.max(0, Math.min(5, Number(saved.rateLimitLevel) || 0)); this.requestsRetryAt = Number(saved.requests?.retryAt) || 0; this.requestsFailures = Math.max(0, Math.min(5, Number(saved.requests?.failures) || 0)); this.requestsError = saved.requests?.error; this.requestsCursor = typeof saved.requests?.cursor === "string" ? saved.requests.cursor : ""; this.requestsScanAt = Number(saved.requests?.scanAt) || 0; } } catch {}
     let cookies: Record<string, string>;
     if (this.options.session) cookies = { auth_token: this.options.session.authToken, ct0: this.options.session.ct0 };
     else if (process.env.X_AUTH_TOKEN && process.env.X_CT0) cookies = { auth_token: process.env.X_AUTH_TOKEN, ct0: process.env.X_CT0 };
@@ -117,6 +127,9 @@ export class XMautrixAdapter implements Adapter {
       this.unlockState = { state: "unlocked", detail: "Connected and ready. Recent chats sync first; older history follows in the background.", updatedAt: Date.now(), pinVerified: true };
       clearInterval(this.inboxTimer);
       this.inboxTimer = setInterval(() => void this.refreshInbox().catch(() => {}), 60_000);
+      clearInterval(this.requestsTimer);
+      this.requestsTimer = setInterval(() => void this.refreshRequests(false).catch(() => {}), 15_000);
+      void this.refreshRequests().catch(() => {});
       // Start the newest inbox immediately without holding the unlock response
       // behind page ingestion. Failed pages keep their cursor for the next poll.
       void this.refreshInbox().catch(() => {});
@@ -194,6 +207,7 @@ export class XMautrixAdapter implements Adapter {
       ...(m.message_data?.reply_data?.id ? { replyToExternalKey: `x:${m.message_data.reply_data.id}`, replyPreview: m.message_data.reply_data.text } : {}),
     };
     await this.onMessage!(message);
+    this.savedContacts.set(chat, { name, handle, isGroup, inboxCategory: message.inboxCategory || saved?.inboxCategory || "general" });
     const sequence = String(m.id || "");
     if (this.unsupportedEvents.get(sequence) === chat) {
       this.unsupportedEvents.delete(sequence);
@@ -230,7 +244,51 @@ export class XMautrixAdapter implements Adapter {
     const deadline = Date.now() + 30_000;
     while (this.inboxBusy && !this.stopped && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 100));
     if (this.stopped || this.inboxBusy || Date.now() < this.retryAt) throw new Error("X is busy or waiting for the platform");
-    await this.refreshInbox();
+    await Promise.all([this.refreshInbox(), this.refreshRequests()]);
+  }
+  /** Poll the newest requests independently of the resumable older request scan. */
+  private refreshRequests(forceLatest = true): Promise<void> {
+    if (this.requestsInFlight) return this.requestsInFlight;
+    if (this.stopped || this.state !== "ready") return Promise.resolve();
+    if (Date.now() < this.requestsRetryAt) return Promise.reject(new MautrixError(this.requestsError || "connector_error", "requests"));
+    const latest = forceLatest || !this.requestsCheckedAt || Date.now() - this.requestsCheckedAt >= 60_000;
+    if (!latest && !this.requestsCursor) return Promise.resolve();
+    const cursor = latest ? "" : this.requestsCursor;
+    this.requestsInFlight = (async () => {
+      try {
+        // The bridge acknowledges each message only after durable storage.
+        const page = await this.rpc.request<RequestResult>("requests", { cursor, historical: !latest });
+        if (this.stopped) return;
+        if (!page || typeof page.hasMore !== "boolean" || !Number.isInteger(page.count) || page.count < 0 ||
+            (page.hasMore && (!page.cursor || page.cursor === cursor))) throw new Error("X request cursor did not advance");
+        if (!this.options.rpcFactory && page.latest?.length) {
+          const { reconcileXConversationTime } = await import("../store");
+          for (const item of page.latest) {
+            const chat = xBrowserConversationId(item.conversation);
+            if (!chat || !Number.isFinite(item.timestamp) || item.timestamp <= 0) throw new Error("Invalid X request activity");
+            await reconcileXConversationTime(this.options.accountId, chat, item.timestamp);
+          }
+        }
+        if (latest) {
+          this.requestsCheckedAt = Date.now();
+          // Do not rewind an older scan every time the latest page is polled.
+          if (!this.requestsScanAt || (!this.requestsCursor && Date.now() - this.requestsScanAt >= 15 * 60_000)) {
+            this.requestsCursor = page.hasMore ? page.cursor : "";
+            this.requestsScanAt = Date.now();
+          }
+        } else this.requestsCursor = page.hasMore ? page.cursor : "";
+        this.requestsTotal = page.total;
+        this.requestsRetryAt = 0; this.requestsFailures = 0; this.requestsError = undefined;
+        this.save(); this.scheduleHistory();
+      } catch (error) {
+        this.requestsError = error instanceof MautrixError ? error.code : "connector_error";
+        this.requestsFailures = Math.min(5, this.requestsFailures + 1);
+        this.requestsRetryAt = Date.now() + Math.min(15 * 60_000, 60_000 * 2 ** (this.requestsFailures - 1));
+        this.save();
+        throw error;
+      }
+    })().finally(() => { this.requestsInFlight = undefined; });
+    return this.requestsInFlight;
   }
   private async refreshInbox() {
     if (this.inboxBusy || this.stopped || Date.now() < this.retryAt) return;
@@ -383,6 +441,7 @@ export class XMautrixAdapter implements Adapter {
   getStatus(): AdapterStatus {
     return { platform: "x", state: this.state, unlock: this.unlockState, detail: "X Chat · Mautrix connector",
       sync: { lastCheckedAt: this.checkedAt || undefined, lastMessageAt: this.lastMessageAt || undefined, pendingChats: this.jobs.size,
+        requests: { lastCheckedAt: this.requestsCheckedAt || undefined, retryAt: this.requestsRetryAt || undefined, error: this.requestsError, total: this.requestsTotal, restoring: Boolean(this.requestsCursor) },
         history: this.checkedAt ? { recentReady: this.completed.size + [...this.jobs.values()].filter(j => !j.recent).length,
           recentPending: [...this.jobs.values()].filter(j => j.recent).length,
           olderPending: [...this.jobs.values()].filter(j => !j.recent).length,
@@ -391,5 +450,5 @@ export class XMautrixAdapter implements Adapter {
         blockedChats: [...this.jobs.values()].filter(j => (j.retryAt || 0) > Date.now()).length, retryAt: this.retryAt || undefined, retryReason: this.retryAt > Date.now() ? "rate_limited" : undefined,
         chats: [...this.jobs].map(([externalId, job]) => ({ externalId, phase: job.recent ? "recent" : "older", state: job.retryAt && job.retryAt > Date.now() ? "blocked" : "queued", retryAt: job.retryAt })) } };
   }
-  async stop() { this.stopped = true; this.state = "disconnected"; this.mediaQueue.clear(); clearTimeout(this.timer); clearTimeout(this.recentTimer); clearInterval(this.inboxTimer); await this.rpc.stop(); }
+  async stop() { this.stopped = true; this.state = "disconnected"; this.mediaQueue.clear(); clearTimeout(this.timer); clearTimeout(this.recentTimer); clearInterval(this.inboxTimer); clearInterval(this.requestsTimer); await this.rpc.stop(); }
 }

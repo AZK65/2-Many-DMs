@@ -70,3 +70,13 @@ by X. Unofficial connectors remain subject to X's service changes and limits.
 
 Checks: `node --import tsx --test sync/x-mautrix.test.ts`,
 `go test -race ./...` in this directory, and the repository TypeScript check.
+
+Message requests use XChat's separate `GetMessageRequestsPageQuery` feed. The
+connector loads its newest page on unlock and checks it about once per minute.
+Older request pages resume independently at a bounded pace; normal chat history
+cannot hold this feed behind its queue. Request senders are resolved by native
+user IDs, and request messages keep their native IDs and Requests category.
+The bridge requires durable message acknowledgements before advancing a page.
+Request cooldowns and older-page progress survive restarts. Reading requests does
+not accept them or mark them read on X. This feed polls; it is not an instant-push
+guarantee, and platform cooldowns can extend the interval.

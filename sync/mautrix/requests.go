@@ -1,0 +1,211 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+
+	"go.mau.fi/mautrix-twitter/pkg/twittermeow"
+	"go.mau.fi/mautrix-twitter/pkg/twittermeow/crypto"
+	"go.mau.fi/mautrix-twitter/pkg/twittermeow/data/payload"
+	"go.mau.fi/mautrix-twitter/pkg/twittermeow/data/response"
+	"go.mau.fi/mautrix-twitter/pkg/twittermeow/data/types"
+)
+
+type requestCursor struct {
+	Typename   string `json:"__typename,omitempty"`
+	ID         string `json:"cursor_id,omitempty"`
+	Descending *bool  `json:"descending,omitempty"`
+	Finished   bool   `json:"pull_finished,omitempty"`
+}
+type requestItem struct {
+	Conversation string   `json:"conversation_id"`
+	Keys         []string `json:"encoded_conversation_key_change_events"`
+	Latest       string   `json:"encoded_message_create_event"`
+	Events       []string `json:"latest_message_events"`
+}
+type requestPage struct {
+	Cursor requestCursor `json:"cursor"`
+	Items  []requestItem `json:"message_request_items"`
+	Total  int           `json:"total_count"`
+}
+
+// XChat requests are a separate GraphQL feed. Legacy /1.1/dm requests do not
+// cover this inbox. Reading this feed never accepts or marks a request read.
+func (b *bridge) readRequestPage(ctx context.Context, cursor string) (*requestPage, error) {
+	continuation := requestCursor{}
+	if cursor != "" {
+		if err := json.Unmarshal([]byte(cursor), &continuation); err != nil || continuation.ID == "" {
+			return nil, errors.New("invalid request cursor")
+		}
+	}
+	variables, err := json.Marshal(map[string]any{"cursor": continuation, "inbox_type": nil, "query_settings": nil})
+	if err != nil {
+		return nil, err
+	}
+	address := "https://api.x.com/graphql/9ZPeVUiUU2_iLiGecVDydg/GetMessageRequestsPageQuery?variables=" + url.QueryEscape(string(variables))
+	headers := b.client.GetBaseHeaders()
+	headers.Set("cookie", b.client.GetCookieString())
+	headers.Set("authorization", twittermeow.BearerToken)
+	headers.Set("x-csrf-token", b.client.GetCookies()["ct0"])
+	headers.Set("x-twitter-auth-type", "OAuth2Session")
+	headers.Set("x-twitter-active-user", "yes")
+	headers.Set("x-twitter-client-language", "en")
+	headers.Set("origin", "https://x.com")
+	headers.Set("accept", "*/*")
+	session := b.client.GetSession()
+	headers.Set("x-client-uuid", session.ClientUUID)
+	transaction, err := crypto.SignTransaction(session.AnimationToken, session.VerificationToken, address, http.MethodGet)
+	if err != nil {
+		return nil, err
+	}
+	headers.Set("x-client-transaction-id", transaction)
+	_, body, err := b.client.MakeRequest(ctx, address, http.MethodGet, headers, nil, types.ContentTypeNone)
+	if err != nil {
+		return nil, err
+	}
+	return decodeRequestPage(body)
+}
+func decodeRequestPage(body []byte) (*requestPage, error) {
+	var result struct {
+		Data struct {
+			Page *requestPage `json:"get_message_requests_page"`
+		} `json:"data"`
+		Errors []json.RawMessage `json:"errors"`
+	}
+	if err := json.Unmarshal(body, &result); err != nil {
+		return nil, fmt.Errorf("invalid request inbox: %w", err)
+	}
+	if len(result.Errors) > 0 || result.Data.Page == nil {
+		return nil, errors.New("request inbox rejected")
+	}
+	p := result.Data.Page
+	if p.Items == nil || (p.Cursor.ID == "" && !p.Cursor.Finished && p.Cursor.Typename != "XChatGetMessageRequestsPageEndCursor") {
+		return nil, errors.New("request inbox coverage unknown")
+	}
+	return p, nil
+}
+func requestEvents(item requestItem) ([]*payload.MessageEvent, error) {
+	if item.Conversation == "" {
+		return nil, errors.New("request identity missing")
+	}
+	encoded := append(append([]string{}, item.Keys...), item.Events...)
+	if item.Latest != "" {
+		encoded = append(encoded, item.Latest)
+	}
+	events, err := historyEvents(item.Conversation, encoded)
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	result := make([]*payload.MessageEvent, 0, len(events))
+	for _, evt := range events {
+		if seen[*evt.SequenceId] {
+			continue
+		}
+		seen[*evt.SequenceId] = true
+		// This route is authoritative for pending requests, including old events
+		// whose wire representation omitted the trust field.
+		trusted := false
+		evt.IsTrusted = &trusted
+		result = append(result, evt)
+	}
+	return result, nil
+}
+func (b *bridge) requestInbox(ctx context.Context, r request) (any, error) {
+	page, err := b.readRequestPage(ctx, r.Cursor)
+	if err != nil {
+		return nil, err
+	}
+	decoded := make([][]*payload.MessageEvent, len(page.Items))
+	ids := map[string]bool{}
+	for i, item := range page.Items {
+		decoded[i], err = requestEvents(item)
+		if err != nil {
+			return nil, err
+		}
+		if strings.Contains(item.Conversation, ":") {
+			for _, id := range strings.Split(item.Conversation, ":") {
+				ids[id] = true
+			}
+		}
+		for _, evt := range decoded[i] {
+			if evt.SenderId != nil {
+				ids[*evt.SenderId] = true
+			}
+		}
+	}
+	profiles := map[string]response.XChatUserResult{}
+	userIDs := make([]string, 0, len(ids))
+	for id := range ids {
+		userIDs = append(userIDs, id)
+	}
+	if len(userIDs) > 0 {
+		// Missing/deactivated profiles must not discard verified request content.
+		if users, e := b.client.GetUsersByIdsForXChat(ctx, payload.NewGetUsersByIdsForXChatVariables(userIDs)); e == nil {
+			for _, u := range users.Data.GetMemberResults.Results {
+				if u.MemberResults != nil {
+					profiles[u.ID] = *u.MemberResults
+				}
+			}
+		}
+	}
+	processor := b.client.GetXChatProcessor()
+	historyCtx := context.WithValue(ctx, historicalKey{}, r.Historical)
+	latest := []map[string]any{}
+	for i, item := range page.Items {
+		var timestamp int64
+		for _, evt := range decoded[i] {
+			if evt.CreatedAtMsec != nil && evt.Detail != nil && evt.Detail.MessageCreateEvent != nil {
+				value, _ := strconv.ParseInt(*evt.CreatedAtMsec, 10, 64)
+				if value > timestamp {
+					timestamp = value
+				}
+			}
+		}
+		if timestamp > 0 {
+			latest = append(latest, map[string]any{"conversation": item.Conversation, "timestamp": timestamp})
+		}
+		detail := response.XChatConversationDetail{ConversationID: item.Conversation}
+		members := map[string]bool{}
+		if strings.Contains(item.Conversation, ":") {
+			for _, id := range strings.Split(item.Conversation, ":") {
+				members[id] = true
+			}
+		}
+		for _, evt := range decoded[i] {
+			if evt.SenderId != nil {
+				members[*evt.SenderId] = true
+			}
+		}
+		for id := range members {
+			if profile, ok := profiles[id]; ok {
+				detail.ParticipantsResults = append(detail.ParticipantsResults, profile)
+			}
+		}
+		b.emit(map[string]any{"event": "conversation", "conversation": detail})
+		for _, keysFirst := range []bool{true, false} {
+			for _, evt := range decoded[i] {
+				isKey := evt.Detail != nil && evt.Detail.ConversationKeyChangeEvent != nil
+				if isKey != keysFirst {
+					continue
+				}
+				if err = processor.ProcessMessage(historyCtx, &payload.Message{MessageEvent: evt}); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+	next := ""
+	if page.Cursor.ID != "" {
+		raw, _ := json.Marshal(requestCursor{ID: page.Cursor.ID, Descending: page.Cursor.Descending})
+		next = string(raw)
+	}
+	return map[string]any{"cursor": next, "hasMore": next != "", "count": len(page.Items), "total": page.Total, "latest": latest}, nil
+}

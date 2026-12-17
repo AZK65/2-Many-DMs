@@ -20,6 +20,7 @@ test("verified PIN and live messages remain usable when initial inbox history fa
   const rpc: MautrixRPC = { request: async <T>(method: string, args?: any) => {
     calls.push(method);
     if (method === "start") return { userId: "100" } as T;
+    if (method === "requests") return { cursor: "", hasMore: false, count: 0, total: 0 } as T;
     if (method === "unlock") return { ready: true } as T;
     if (method === "inbox") {
       if (firstInbox) { firstInbox = false; return inbox.promise; }
@@ -71,7 +72,7 @@ test("a rejected PIN never starts inbox history or confirms a live connection", 
   assert.equal(adapter.getStatus().state, "disconnected");
 });
 
-async function fixture(t: any, custom?: (method: string, args: any) => Promise<any>) {
+async function fixture(t: any, custom?: (method: string, args: any) => Promise<any>, requests?: (args: any) => Promise<any>) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "mautrix-test-"));
   const checkpoint = path.join(directory, "checkpoint.json");
   const messages: InboundMessage[] = [];
@@ -80,6 +81,7 @@ async function fixture(t: any, custom?: (method: string, args: any) => Promise<a
   const rpc: MautrixRPC = { request: async <T>(method: string, args?: any) => {
     calls.push({ method, args });
     if (method === "start") return { userId: "100" } as T;
+    if (method === "requests") return requests ? requests(args) : { cursor: "", hasMore: false, count: 0, total: 0 } as T;
     if (method === "unlock") return { ready: true } as T;
     if (method === "inbox") return { maxSequence: "500", cursor: { pull_finished: true } } as T;
     if (custom) return custom(method, args);
@@ -449,4 +451,65 @@ test("unavailable members retain their native IDs without borrowing another memb
   assert.equal(f.calls.filter(c => c.method === "conversation").length, 1);
   assert.equal(f.messages[0].sender?.externalKey, "x:user:200");
   assert.equal(f.messages[0].sender?.name, "Member");
+});
+
+test("request discovery runs while encrypted history is blocked and keeps its own older cursor", async t => {
+  const older = deferred<any>();
+  const seen: string[] = [];
+  const f = await fixture(t, async () => older.promise, async args => {
+    seen.push(args.cursor);
+    return { cursor: args.cursor ? "older-2" : "older-1", hasMore: true, count: 10, total: 28 };
+  });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const restoring = f.adapter.restoreNext();
+  await (f.adapter as any).refreshRequests(false);
+  assert.deepEqual(seen, ["", "older-1"]);
+  await (f.adapter as any).refreshRequests();
+  assert.equal((f.adapter as any).requestsCursor, "older-2");
+  assert.equal(f.adapter.getStatus().sync?.requests?.total, 28);
+  assert.equal(f.adapter.getStatus().state, "ready");
+  older.resolve({ cursor: "", hasMore: false, count: 0 }); await restoring;
+  assert.equal(JSON.parse(fs.readFileSync(f.checkpoint, "utf8")).requests.cursor, "older-2");
+});
+
+test("failed request pages retain their checkpoint and cooldown without blocking live messages", async t => {
+  let fail = false;
+  const f = await fixture(t, async () => ({ cursor: "", hasMore: false, count: 0 }), async () => {
+    if (fail) throw new MautrixError("rate_limited", "requests");
+    return { cursor: "older-1", hasMore: true, count: 10, total: 25 };
+  });
+  await new Promise<void>(resolve => setImmediate(resolve)); fail = true;
+  await assert.rejects((f.adapter as any).refreshRequests(false), /rate limited/);
+  assert.equal((f.adapter as any).requestsCursor, "older-1");
+  assert.equal((f.adapter as any).retryAt, 0);
+  assert.ok(f.adapter.getStatus().sync!.requests!.retryAt! > Date.now());
+  const before = f.calls.length;
+  await assert.rejects((f.adapter as any).refreshRequests(false));
+  assert.equal(f.calls.length, before);
+  await f.emit({ event: "message", nativeId: "live", message: { conversation_id: "100:200", time: "1790000000000", trusted: true, message_data: { sender_id: "200", text: "Live unaffected" } } });
+  assert.equal(f.messages.at(-1)?.body, "Live unaffected");
+  assert.equal(f.adapter.getStatus().state, "ready");
+  const saved = JSON.parse(fs.readFileSync(f.checkpoint, "utf8"));
+  assert.equal(saved.requests.cursor, "older-1");
+  assert.ok(saved.requests.retryAt > Date.now());
+});
+
+test("request classification survives omitted trust and changes only with explicit trusted evidence", async t => {
+  const f = await fixture(t, async () => ({ cursor: "", hasMore: false, count: 0 }));
+  for (const [id, trusted] of [["request", false], ["history", undefined], ["accepted", true], ["later", undefined]] as const) {
+    await f.emit({ event: "message", nativeId: id, historical: true,
+      message: { conversation_id: "100:200", time: "1790000000000", trusted, message_data: { sender_id: "200", text: "Complete request body" } } });
+  }
+  assert.deepEqual(f.messages.map(m => m.inboxCategory), ["spam", "spam", "general", "general"]);
+  assert.equal(f.messages[0].contact.name, "Test Person");
+  assert.equal(f.messages[0].body, "Complete request body");
+  assert.equal(f.messages[0].messageExternalId, "x:request");
+});
+
+test("a repeated request cursor is not accepted as successful progress", async t => {
+  const f = await fixture(t, undefined, async () => ({ cursor: "same", hasMore: true, count: 10, total: 20 }));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await assert.rejects((f.adapter as any).refreshRequests(false), /cursor did not advance/);
+  assert.equal((f.adapter as any).requestsCursor, "same");
+  assert.equal(f.adapter.getStatus().sync?.requests?.error, "connector_error");
 });

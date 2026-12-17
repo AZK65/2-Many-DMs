@@ -8,6 +8,7 @@ export type ChatSyncIssue = {
 };
 
 export type SyncHealth = {
+  requests?: { lastCheckedAt?: number; retryAt?: number; error?: string; total?: number; restoring?: boolean };
   lastCheckedAt?: number;
   lastMessageAt?: number;
   pendingChats: number;

@@ -36,6 +36,7 @@ type request struct {
 	PIN               string                    `json:"pin"`
 	Conversation      string                    `json:"conversation"`
 	Cursor            string                    `json:"cursor"`
+	Historical        bool                      `json:"historical"`
 	InboxCursor       *payload.XChatCursor      `json:"inboxCursor"`
 	Text              string                    `json:"text"`
 	MessageID         string                    `json:"messageId"`
@@ -358,6 +359,12 @@ func (b *bridge) handle(r request) {
 				b.ready.Store(false)
 			}
 		}
+	case "requests":
+		if !b.ready.Load() {
+			b.fail(r.ID, "not_ready", r.Method, false)
+			return
+		}
+		result, err = b.requestInbox(ctx, r)
 	case "inbox":
 		if !b.ready.Load() {
 			b.fail(r.ID, "not_ready", r.Method, false)
