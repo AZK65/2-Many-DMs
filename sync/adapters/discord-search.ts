@@ -5,7 +5,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import WebSocket from "ws";
 import { PrismaClient } from "@prisma/client";
 import type { Adapter, AdapterStatus, InboundMessage, SentMessage } from "./types";
-import { discordReadPath, discordRetryDelay, discordInboxCategory, mergeDiscordPrivateChat, privateDiscordMessage, type DiscordPerson, type DiscordPrivateChat, type DiscordSearchMessage } from "../discord-search-core";
+import { discordPersonName, discordReadPath, discordRetryDelay, discordInboxCategory, mergeDiscordPrivateChat, privateDiscordMessage, type DiscordPerson, type DiscordPrivateChat, type DiscordSearchMessage } from "../discord-search-core";
 
 type Progress = { before?: string; complete?: boolean; latestId?: string; requestPreviewId?: string; since: number; blockedUntil?: number; recent?: { before?: string; stopId?: string; latestId?: string } };
 type Checkpoint = { version: 1; userId: string; chats: Record<string, Progress> };
@@ -15,6 +15,7 @@ export type DiscordSearchSession = { token: string; userId: string; username: st
 /** Explicitly read-only personal inbox index. No send, react, acknowledge,
  * relationship, presence, channel creation, or moderation REST operations. */
 export class DiscordSearchAdapter implements Adapter {
+  onTyping?: Adapter["onTyping"];
   platform = "discord" as const;
   private status: AdapterStatus = { platform: "discord", state: "starting", detail: "Connecting Discord search…" };
   private abort = new AbortController();
@@ -333,8 +334,21 @@ export class DiscordSearchAdapter implements Adapter {
           await this.refreshChats();
         }).catch(() => { this.lastCheckedAt = undefined; });
       }
+      if (packet.t === "TYPING_START" && !packet.d?.guild_id) {
+        const chat = this.channels.get(packet.d?.channel_id);
+        const actor = packet.d?.user_id;
+        if (chat && actor && actor !== this.session.userId) {
+          const person = chat.recipients?.find(user => user.id === actor);
+          this.onTyping?.({ chat: chat.id, actor: chat.type === 1 ? chat.id : actor, active: true,
+            name: person ? discordPersonName(person) : undefined });
+        }
+      }
       if (packet.t === "MESSAGE_CREATE" && packet.d && !packet.d.guild_id) {
         const message = packet.d as DiscordSearchMessage;
+        const chat = this.channels.get(message.channel_id);
+        if (chat && message.author?.id !== this.session.userId) {
+          this.onTyping?.({ chat: chat.id, actor: chat.type === 1 ? chat.id : message.author?.id, active: false });
+        }
         this.eventQueue = this.eventQueue.then(() => this.ingest(message)).catch(() => {
           // History reconciliation retries persistence failures using native IDs.
           this.lastCheckedAt = undefined;

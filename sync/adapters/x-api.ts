@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { xMembershipBody } from "../group-events";
 import path from "node:path";
 import { extFromMime, saveMedia, MAX_BYTES } from "../media";
 import { existingAvatar, saveAvatarFromUrl } from "../avatars";
@@ -268,7 +269,8 @@ export class XApiAdapter implements Adapter {
         continue;
       }
 
-      const m = entry.message;
+      const membership = entry.participants_join || entry.participants_leave;
+      const m = membership || entry.message;
       if (!m) continue;
       const md = m.message_data || {};
       const convId: string = m.conversation_id || md.conversation_id;
@@ -286,7 +288,7 @@ export class XApiAdapter implements Adapter {
         conv?.low_quality === true
           ? "spam"
           : "general";
-      const isGroup = conv?.type === "GROUP_DM";
+      const isGroup = !!membership || conv?.type === "GROUP_DM";
       const senderId = String(md.sender_id || "");
       const direction: "in" | "out" = senderId === this.myId ? "out" : "in";
 
@@ -350,6 +352,14 @@ export class XApiAdapter implements Adapter {
         sender: senderInfo,
       };
 
+      if (membership) {
+        const summary = xMembershipBody(m, Boolean(entry.participants_leave), id =>
+          id === this.myId ? "You" : users[id]?.name || users[id]?.screen_name);
+        if (!summary || !m.id || !Number.isFinite(Number(m.time)) || Number(m.time) <= 0) continue;
+        im.groupEvent = true;
+        im.body = summary;
+        im.messageExternalId = `x:membership:${convId}:${m.id}`;
+      }
       const att = md.attachment;
       const mt = mediaTypeFromAttachment(att);
       if (mt && att) {

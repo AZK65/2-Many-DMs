@@ -1,5 +1,7 @@
 "use client";
 
+import { setTyping } from "./live-typing";
+
 type Listener = () => void;
 const listeners = new Set<Listener>();
 let source: EventSource | undefined;
@@ -11,12 +13,15 @@ function subscribe(listener: Listener) {
   if (!source && typeof EventSource !== "undefined") {
     source = new EventSource("/api/inbox/events");
     source.onopen = () => { connected = true; changed(); };
-    source.onerror = () => { connected = false; };
+    source.onerror = () => { connected = false; setTyping([]); };
+    source.addEventListener("typing", event => {
+      try { setTyping(JSON.parse(event.data)); } catch { setTyping([]); }
+    });
     source.addEventListener("change", changed);
   }
   return () => {
     listeners.delete(listener);
-    if (!listeners.size) { source?.close(); source = undefined; connected = false; }
+    if (!listeners.size) { source?.close(); source = undefined; connected = false; setTyping([]); }
   };
 }
 

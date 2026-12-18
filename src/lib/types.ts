@@ -212,6 +212,7 @@ export interface EmailActivityDTO {
 }
 
 export interface MessageDTO {
+  groupEvent?: boolean;
   id: string;
   editedAt?: string | null;
   deletedAt?: string | null;

@@ -1,3 +1,4 @@
+import { membershipBody } from "../group-events";
 import path from "node:path";
 import { addWebGroupMember } from "../group-member-transports";
 import { randomUUID } from "node:crypto";
@@ -133,6 +134,7 @@ function mediaDescriptorFromWa(msg: any): {
 }
 
 export class WhatsAppAdapter implements Adapter {
+  onTyping?: Adapter["onTyping"];
   platform = "whatsapp" as const;
   private client!: Client;
   private state: AdapterStatus["state"] = "starting";
@@ -207,6 +209,43 @@ export class WhatsAppAdapter implements Adapter {
         args: [...HARDENED_CHROME_ARGS, ...proxyArgs(proxy)],
       },
     });
+  }
+
+  // Some Web builds expose received chat states on the Presence collection.
+  // Observe only states already delivered to the page. Do not subscribe to
+  // contacts or change the account's online status.
+  private async observeTyping(client: Client) {
+    const page = client.pupPage;
+    if (!page || !this.onTyping) return;
+    if (!await page.evaluate(() => typeof (window as any).omniChatState === "function")) {
+      await page.exposeFunction("omniChatState", (chat: string, actor: string, active: boolean) => {
+        if (!this.isCurrentClient(client) || typeof chat !== "string" || typeof actor !== "string" ||
+            (!isGroupChat(chat) && !isIndividualChat(chat)) || !isIndividualChat(actor) ||
+            actor === client.info?.wid?._serialized || actor === (client.info as any)?.lid?._serialized) return;
+        this.onTyping?.({ chat, actor, active: active === true, name: whatsappDisplayName(this.contactNames.get(actor)) || undefined });
+      });
+    }
+    // Pass plain JS so the worker transpiler cannot inject module-local
+    // function naming helpers into the isolated browser context.
+    await page.evaluate(`(() => {
+      const w = window;
+      const presence = w.Store?.Presence || w.require?.("WAWebCollections")?.Presence;
+      if (!presence?.on || w.omniObservedPresence === presence) return;
+      w.omniObservedPresence = presence;
+      const observe = (model) => {
+        const chat = model.id?._serialized;
+        const states = model.chatstates;
+        if (!chat || !states?.on) return;
+        const update = (state) => {
+          const actor = state.id?._serialized || state.participant?._serialized || chat;
+          void w.omniChatState(chat, actor, state.type === "composing");
+        };
+        states.on("add change:type", update);
+        states.on("remove", (state) => void w.omniChatState(chat, state.id?._serialized || chat, false));
+      };
+      presence.on("add", observe);
+      presence.getModelsArray?.().forEach(observe);
+    })()`);
   }
 
   // WhatsApp Web changed MsgKey serialization and the history-loader signature
@@ -1000,6 +1039,7 @@ export class WhatsAppAdapter implements Adapter {
         console.error("[whatsapp] compatibility patch failed:", error);
       }
       if (!this.isCurrentClient(client) || epoch !== this.authEpoch) return;
+      void this.observeTyping(client).catch(() => {});
       this.watchBrowser(client);
       this.state = "ready";
       this.qrGeneration++;
@@ -1090,6 +1130,16 @@ export class WhatsAppAdapter implements Adapter {
       }
     });
 
+    const membership = async (notice: any) => {
+      if (!this.isCurrentClient(client)) return;
+      try {
+        const message = await this.toInbound(notice, { downloadAvatar: false });
+        if (message?.groupEvent && this.isCurrentClient(client)) await onMessage(message);
+      } catch (error) { console.error("[whatsapp] group event error:", error); }
+    };
+    client.on("group_join", membership);
+    client.on("group_leave", membership);
+
     client.on("message_create", async (msg: any) => {
       if (!this.isCurrentClient(client)) return;
       try {
@@ -1116,7 +1166,7 @@ export class WhatsAppAdapter implements Adapter {
       resolveQuoted?: boolean;
     } = {}
   ): Promise<InboundMessage | null> {
-    const chatId: string = msg.fromMe ? msg.to : msg.from;
+    const chatId: string = msg.chatId || (msg.fromMe ? msg.to : msg.from);
     const group = isGroupChat(chatId);
     if (!isIndividualChat(chatId) && !group) return null;
     // Skip WhatsApp system/protocol artifacts (e.g. "0@c.us") that aren't
@@ -1124,8 +1174,27 @@ export class WhatsAppAdapter implements Adapter {
     if (/^0+@(c\.us|lid)$/.test(chatId)) return null;
     if (msg.type === "e2e_notification" || msg.type === "notification_template")
       return null;
+    let event: string | undefined;
+    const notice = msg.type === "gp2" ? msg._data : msg.chatId ? msg : null;
+    if (group && notice && nativeMessageId(msg)) {
+      const type = notice.subtype || notice.type;
+      const action = type === "add" || type === "remove" || type === "leave" ? type
+        : ["invite", "linked_group_join"].includes(type) ? "join" : null;
+      if (!action) return null;
+      const jid = (value: any) => value?._serialized || (typeof value === "string" ? value : "");
+      const ids = (notice.recipientIds || notice.recipients || []).map(jid);
+      const actor = jid(notice.author);
+      const names = new Map<string, string>();
+      await Promise.all([...new Set<string>([actor, ...ids])].filter(Boolean).slice(0, 12).map(async id => {
+        if (id === this.client.info?.wid?._serialized || id === (this.client.info as any)?.lid?._serialized) { names.set(id, "You"); return; }
+        const contact = this.contactNames.get(id) || await withTimeout(this.client.getContactById(id), 1500, "group member").catch(() => null);
+        const label = whatsappDisplayName(contact);
+        if (label) names.set(id, label);
+      }));
+      event = membershipBody(action, actor, ids, id => names.get(id));
+    }
     const incomingMediaType = msg.hasMedia ? mediaTypeFromWa(msg.type) : null;
-    if (!String(msg.body || "").trim() && !incomingMediaType) return null;
+    if (!event && !String(msg.body || "").trim() && !incomingMediaType) return null;
 
     // Resolve the OTHER party from the chat peer, not msg.getContact() — for
     // our own outgoing messages that would return us, not the recipient.
@@ -1179,6 +1248,8 @@ export class WhatsAppAdapter implements Adapter {
       },
       isGroup: group,
     };
+
+    if (event) return { ...base, body: event, groupEvent: true };
 
     this.messageCache.set(base.messageExternalId, msg);
     if (this.messageCache.size > 2000) {

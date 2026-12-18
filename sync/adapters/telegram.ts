@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import { Api, TelegramClient, utils } from "teleproto";
 import bigInt from "big-integer";
 import { StringSession } from "teleproto/sessions";
-import { NewMessage, NewMessageEvent } from "teleproto/events";
+import { ChatAction, ChatActionEvent, NewMessage, NewMessageEvent } from "teleproto/events";
 import { existingAvatar, saveAvatarBuffer } from "../avatars";
 import { TelegramHistorySync } from "../telegram-history-sync";
 import { RecentChatRefresh } from "../recent-chat-refresh";
@@ -150,7 +150,12 @@ type TelegramBuildOptions = {
   throwMediaErrors?: boolean;
 };
 
+function isMembershipAction(msg: any) {
+  return /^MessageActionChat(AddUser|DeleteUser|JoinedByLink|JoinedByRequest)$/.test(msg?.action?.className);
+}
+
 export class TelegramAdapter implements Adapter {
+  onTyping?: Adapter["onTyping"];
   platform = "telegram" as const;
   readonly resyncKeepsConnection = true;
   private client: TelegramClient;
@@ -161,6 +166,7 @@ export class TelegramAdapter implements Adapter {
   private handlersInstalled = false;
   private stopped = false;
   // forum channel id -> (topicId -> title), fetched once per channel.
+  private selfId = "";
   private senderNames = new Map<string, string>();
   private avatarEntities = new Map<string, any>();
   private forumTopics = new Map<string, Map<number, string>>();
@@ -487,7 +493,7 @@ export class TelegramAdapter implements Adapter {
     // as the group itself, so one person appeared to be two. Fall back to the
     // id fields, which are always present, and resolve the name separately.
     if (isGroup && !msg.out && !chat.broadcast) {
-      const cached: any = msg.sender;
+      const cached: any = msg.sender || msg._entities?.get?.(String(msg.fromId?.userId));
       const senderId =
         cached?.id ?? msg.senderId ?? msg.fromId?.userId ?? msg.fromId?.channelId;
       if (senderId != null) {
@@ -516,6 +522,23 @@ export class TelegramAdapter implements Adapter {
         };
         if (senderEntity) this.avatarEntities.set(String(senderId), senderEntity);
       }
+    }
+
+    if (isGroup && isMembershipAction(msg)) {
+      const names = new Map<string, string>();
+      const targets: unknown[] = msg.action.users || [msg.action.userId];
+      // A mass addition without cached entities should not issue a lookup per person.
+      for (const value of targets) {
+        if (value == null) continue;
+        const id = String(value);
+        const entity = msg._entities?.get?.(id);
+        if (id !== this.selfId && targets.length > 5 && !entity && !this.senderNames.has(id)) continue;
+        const name = id === this.selfId ? "you" : await this.senderName(id, entity);
+        if (name !== "Member") names.set(id, name);
+      }
+      base.groupEvent = true;
+      base.body = telegramSpecialBody(msg, base.sender?.name, names);
+      return base;
     }
 
     const resolved = resolveMedia(msg);
@@ -667,6 +690,7 @@ export class TelegramAdapter implements Adapter {
           const me: any = await this.client.getMe();
           if (!me?.id) throw new Error("Telegram session expired. Reconnect your account.");
           if (this.stopped) throw new Error("Telegram connector is stopped");
+          this.selfId = String(me.id);
           const firstInitialization = !this.liveInitialized;
           this.initializeSync();
           this.liveInitialized = true;
@@ -802,6 +826,29 @@ export class TelegramAdapter implements Adapter {
           console.error("[telegram] handler error:", e);
         }
       }, new NewMessage({}));
+
+      // NewMessage excludes MessageService. Use the same native ID for live
+      // actions and history, ignoring duplicate participant-only updates.
+      this.client.addEventHandler(async (event: ChatActionEvent) => {
+        const msg: any = event.actionMessage;
+        if (this.stopped || !this.onMessage || !isMembershipAction(msg)) return;
+        try {
+          const chat = await event.getChat();
+          if (!chat || this.stopped || !this.onMessage) return;
+          msg._entities = event._entities;
+          await this.ingestMessage(chat, msg, this.onMessage, { downloadMedia: false, downloadAvatar: false });
+        } catch (error) { console.error("[telegram] group event error:", error); }
+      }, new ChatAction({}));
+
+      this.client.addEventHandler((update: any) => {
+        if (this.stopped || !/^Update(User|ChatUser|ChannelUser)Typing$/.test(update?.className)) return;
+        const actor = String(update.userId ?? update.fromId?.userId ?? "");
+        const id = String(update.channelId ?? update.chatId ?? update.userId ?? "");
+        if (!actor || !id || actor === this.selfId) return;
+        const topic = update.topMsgId || (this.forumTopics.has(id) ? 1 : undefined);
+        this.onTyping?.({ chat: topic ? `${id}__t${topic}` : id, actor, name: this.senderNames.get(actor),
+          active: update.action?.className === "SendMessageTypingAction" });
+      });
 
       // Read-state sync: Telegram pushes UpdateReadHistoryInbox when you read a
       // chat on another device, so we can clear the unread badge here.

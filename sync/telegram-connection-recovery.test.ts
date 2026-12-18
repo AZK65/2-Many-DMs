@@ -56,12 +56,29 @@ test("failed initial connection recovers live messages, reads, reactions and his
   assert.ok(f.adapter.getStatus().sync);
   assert.equal(f.calls.dialogs, 1);
   await f.handlers[0]({ message: f.message });
-  await f.handlers[1]({ className: "UpdateReadHistoryInbox", peer: { userId: 9 } });
-  await f.handlers[2]({ className: "UpdateMessageReactions", peer: { userId: 9 }, msgId: 42,
+  await f.handlers[3]({ className: "UpdateReadHistoryInbox", peer: { userId: 9 } });
+  await f.handlers[4]({ className: "UpdateMessageReactions", peer: { userId: 9 }, msgId: 42,
     reactions: { results: [{ reaction: { emoticon: "👍" }, count: 1 }] } });
   assert.deepEqual(f.saved, [f.message]);
   assert.deepEqual(f.reads, ["9"]);
   assert.equal(f.reactions.length, 1);
+});
+
+test("typing and service events preserve actor, topic and cancellation without echoing self", async t => {
+  const f = fixture(t);
+  const activity: unknown[] = [];
+  f.adapter.onTyping = (update: unknown) => activity.push(update);
+  await f.start();
+  const update = { className: "UpdateChannelUserTyping", channelId: 42, topMsgId: 8, fromId: { userId: 7 },
+    action: { className: "SendMessageTypingAction" } };
+  f.adapter.senderNames.set("7", "Sam");
+  await f.handlers[2](update);
+  await f.handlers[2]({ ...update, fromId: { userId: 1 } });
+  await f.handlers[2]({ ...update, action: { className: "SendMessageCancelAction" } });
+  assert.deepEqual(activity, [true, false].map(active => ({ chat: "42__t8", actor: "7", name: "Sam", active })));
+  const actionMessage = { action: { className: "MessageActionChatDeleteUser", userId: 7 } };
+  await f.handlers[1]({ actionMessage, getChat: async () => ({ id: 42 }) });
+  assert.deepEqual(f.saved, [actionMessage]);
 });
 
 test("unfinished Telegram batches continue after one second instead of waiting five minutes", async t => {
@@ -108,7 +125,7 @@ test("authorization failure with an open socket is not reported as connected", a
   await f.adapter.ensureReady();
   assert.equal(f.adapter.getStatus().state, "ready");
   assert.equal(f.calls.connect, 1);
-  assert.equal(f.handlers.length, 3);
+  assert.equal(f.handlers.length, 5);
 });
 
 test("repeated recovery keeps one listener set, history scheduler and checkpoint owner", async t => {
@@ -121,7 +138,7 @@ test("repeated recovery keeps one listener set, history scheduler and checkpoint
     assert.equal(f.adapter.historyTimer, timer);
   }
   await f.start();
-  assert.equal(f.handlers.length, 3);
+  assert.equal(f.handlers.length, 5);
   assert.equal(f.calls.connect, 4);
   assert.equal(f.calls.dialogs, 4);
   for (const handler of f.handlers) await handler({ message: f.message });
@@ -141,7 +158,7 @@ test("manual Telegram resync keeps the live socket, listeners and history checkp
   assert.ok(f.calls.dialogs > before.dialogs);
   assert.equal(f.adapter.historySync, history);
   assert.equal(f.adapter.historyTimer, timer);
-  assert.equal(f.handlers.length, 3);
+  assert.equal(f.handlers.length, 5);
   await f.handlers[0]({ message: f.message });
   assert.deepEqual(f.saved, [f.message]);
 });
@@ -154,7 +171,7 @@ test("manual Telegram resync restores a dropped socket before refreshing history
   assert.equal(f.client.connected, true);
   assert.equal(f.calls.connect, 2);
   assert.equal(f.adapter.getStatus().state, "ready");
-  assert.equal(f.handlers.length, 3);
+  assert.equal(f.handlers.length, 5);
 });
 
 test("concurrent startup, sends and recovery share full initialization, not just connect", async t => {
@@ -171,7 +188,7 @@ test("concurrent startup, sends and recovery share full initialization, not just
   assert.equal(f.calls.connect, 1);
   assert.equal(f.calls.authorize, 1);
   assert.equal(f.calls.disconnect, 0);
-  assert.equal(f.handlers.length, 3);
+  assert.equal(f.handlers.length, 5);
   assert.equal(f.adapter.getStatus().state, "ready");
 });
 
@@ -203,7 +220,7 @@ test("a socket drop clears readiness until authenticated message sync resumes", 
   assert.equal(f.adapter.getStatus().state, "ready");
   assert.equal(f.adapter.getStatus().detail, "@test_account");
   assert.equal(f.calls.authorize, 2);
-  assert.equal(f.handlers.length, 3);
+  assert.equal(f.handlers.length, 5);
 });
 
 test("empty authorization result never becomes ready", async t => {

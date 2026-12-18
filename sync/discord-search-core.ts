@@ -1,3 +1,4 @@
+import { membershipBody } from "./group-events";
 import { discordAttachmentMedia, type DiscordAttachment } from "./discord-attachments";
 import type { InboundMessage } from "./adapters/types";
 
@@ -14,6 +15,7 @@ export function mergeDiscordPrivateChat(previous: DiscordPrivateChat | undefined
   return { ...previous, ...Object.fromEntries(Object.entries(incoming).filter(([, value]) => value !== undefined)) } as DiscordPrivateChat;
 }
 export type DiscordSearchMessage = {
+  type?: number; mentions?: DiscordPerson[];
   id: string; channel_id: string; content?: string; timestamp: string; author: DiscordPerson;
   attachments?: DiscordAttachment[];
   message_reference?: { message_id?: string };
@@ -33,6 +35,15 @@ export function discordPhoto(user?: DiscordPerson) {
 export function discordPersonName(user?: DiscordPerson) {
   return user?.global_name || user?.username || "Discord member";
 }
+export function discordMembership(message: DiscordSearchMessage, selfId?: string) {
+  const { type, author, mentions } = message;
+  if (type !== 1 && type !== 2 && type !== 7) return;
+  const people = [author, ...mentions || []];
+  return membershipBody(type === 7 ? "join" : type === 1 ? "add" : "remove", author.id,
+    type === 7 ? [author.id] : (mentions || []).map(user => user.id), id =>
+      id === selfId ? "You" : discordPersonName(people.find(user => user.id === id)));
+}
+
 export function privateDiscordMessage(chat: DiscordPrivateChat, message: DiscordSearchMessage, selfId: string): InboundMessage | null {
   if (![1, 3].includes(chat.type) || !/^\d+$/.test(chat.id) || message.channel_id !== chat.id ||
       !/^\d+$/.test(message.id) || !/^\d+$/.test(message.author?.id || "")) return null;
@@ -44,12 +55,13 @@ export function privateDiscordMessage(chat: DiscordPrivateChat, message: Discord
   const name = group ? chat.name || people.map(discordPersonName).join(", ") || "Discord group" : discordPersonName(peer);
   const attachment = message.attachments?.[0];
   const attachments = (message.attachments || []).slice(1).map(file => file.filename).filter(Boolean);
+  const event = group && discordMembership(message, selfId);
   const body = [message.content || "", attachments.length ? `Attachments: ${attachments.join(", ")}` : ""].filter(Boolean).join("\n");
   // Read-only indexing must never create unread floods or trigger outbound rules,
   // including when the indexed message arrived over the live gateway.
   return {
     platform: "discord", chatExternalId: chat.id, messageExternalId: `discord:${chat.id}:${message.id}`,
-    direction: message.author.id === selfId ? "out" : "in", body, timestamp, timestampVerified: true, historical: true,
+    direction: message.author.id === selfId ? "out" : "in", body: event || body, groupEvent: event ? true : undefined, timestamp, timestampVerified: true, historical: true,
     media: attachment ? discordAttachmentMedia(attachment, chat.id) : undefined,
     isGroup: group, inboxCategory: discordInboxCategory(chat),
     contact: { externalKey: group ? `discord-group:${chat.id}` : `discord-user:${peer?.id || chat.id}`,

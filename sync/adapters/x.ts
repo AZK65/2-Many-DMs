@@ -130,6 +130,7 @@ function previewSignature(conversation: ScrapedConversation): string {
 }
 
 export class XAdapter implements Adapter {
+  onTyping?: Adapter["onTyping"];
   platform = "x" as const;
   private browser?: Browser;
   // Keep only the two inbox views mounted so XChat's live updates can arrive
@@ -983,6 +984,10 @@ export class XAdapter implements Adapter {
       let updates = 0;
       for (const conversation of [...general, ...requests.filter((item) => !generalIds.has(item.id))]) {
         if (!current()) return;
+        const active = conversation.direction === "in" && isXTypingPreview(conversation.preview) &&
+          !/recording audio/i.test(conversation.preview);
+        this.onTyping?.({ chat: conversation.id, actor: "preview", active,
+          name: active ? conversation.preview.match(/^([^:\n]+?)\s+is typing/i)?.[1] : undefined });
         if (await this.persistPreview(conversation, this.onMessage!, false, current)) updates++;
       }
       if (updates) console.log(`[x] live inbox saved ${updates} preview update(s) at=${new Date().toISOString()}`);
@@ -1760,8 +1765,7 @@ export class XAdapter implements Adapter {
               /^(now|today|yesterday)$/i.test(line) ||
               /^\d{1,2}:\d{2}\s*(AM|PM)?$/i.test(line) ||
               /^(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\s+\d{1,2}$/i.test(line) ||
-              line === timeLabel ||
-              /^(typing|recording audio)(?:\s*[.…]+)?$/i.test(line)
+              line === timeLabel
             );
           });
           const image = anchor.querySelector("img") as HTMLImageElement | null;
@@ -1803,6 +1807,10 @@ export class XAdapter implements Adapter {
       }, inboxCategory);
       for (const conversation of visible) {
         if (conversation.id && !found.has(conversation.id)) {
+          if (isXTypingPreview(conversation.preview)) {
+            found.set(conversation.id, conversation);
+            continue;
+          }
           let timestamp = parseXDate(conversation.timeLabel, Date.now(), "Today");
           const key = `${inboxCategory}:${conversation.id}`;
           const signature = `${conversation.direction}:${conversation.preview}`;

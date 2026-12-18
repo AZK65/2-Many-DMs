@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
+import { TypingIndicator } from "./TypingIndicator";
 import { watchInboxChanges } from "@/lib/live-inbox";
 import { AnimatePresence, motion } from "motion/react";
 import type {
@@ -2625,7 +2626,7 @@ export function Inbox({ readOnly = false }: { readOnly?: boolean }) {
                         {drafts[c.id].text.trim()}
                       </>
                     ) : (
-                      <>{c.lastMessageDelivery && c.lastMessageDelivery !== "sent" && <span className="font-medium text-amber-600 dark:text-amber-400">{c.lastMessageDelivery === "failed" ? "Failed: " : c.lastMessageDelivery === "unconfirmed" ? "Unconfirmed: " : "Sending: "}</span>}{c.lastMessage}</>
+                      <TypingIndicator chat={c}>{c.lastMessageDelivery && c.lastMessageDelivery !== "sent" && <span className="font-medium text-amber-600 dark:text-amber-400">{c.lastMessageDelivery === "failed" ? "Failed: " : c.lastMessageDelivery === "unconfirmed" ? "Unconfirmed: " : "Sending: "}</span>}{c.lastMessage}</TypingIndicator>
                     )}
                   </span>
                   <div className="flex shrink-0 items-center gap-1.5">

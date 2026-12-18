@@ -5,6 +5,7 @@ export type MediaType = "image" | "video" | "audio" | "sticker" | "file";
 export type AvatarRefreshResult = { url?: string; source: "downloaded" | "cached" | "unavailable" };
 
 export interface InboundMessage {
+  groupEvent?: boolean; // Native membership service event, never inferred from authored text.
   platform: Platform;
   accountId?: string; // which connected Account this message belongs to (injected by the worker)
   chatExternalId: string; // platform conversation/peer id (used to route replies)
@@ -166,6 +167,7 @@ export interface InboundReaction {
 }
 
 export interface Adapter {
+  onTyping?: (update: import("../typing").TypingUpdate) => void;
   platform: Platform;
   addGroupMember?(chatExternalId: string, participantKey: string): Promise<Pick<import("../../src/lib/group-membership").MemberResult, "status" | "detail">>;
   editMessage?(chatExternalId: string, messageExternalId: string, body: string, context?: { expectedBody: string }): Promise<void>;

@@ -95,6 +95,22 @@ async function fixture(t: any, custom?: (method: string, args: any) => Promise<a
   return { adapter, emit, calls, messages, checkpoint };
 }
 
+test("group membership and typing arrive separately from X messages", async t => {
+  const f = await fixture(t);
+  const typing: unknown[] = [];
+  f.adapter.onTyping = event => typing.push(event);
+  await f.emit({ event: "conversation", conversation: { conversation_id: "g1", group_metadata: { group_name: "Team" },
+    group_members_results: [{ rest_id: "200", result: { core: { name: "Sam" } } }] } });
+  await f.emit({ event: "typing", conversationId: "g1", actor: "100" });
+  await f.emit({ event: "typing", conversationId: "g1", actor: "200" });
+  assert.deepEqual(typing, [{ chat: "g1", actor: "200", name: "Sam", active: true }]);
+  assert.equal(f.messages.length, 0);
+  const membership = { conversation_id: "g1", time: "1790000000000", participants: [{ user_id: "200" }] };
+  await f.emit({ event: "join", membership: { ...membership, sender_id: "100", id: "700" } });
+  await f.emit({ event: "leave", membership: { ...membership, id: "701" } });
+  assert.deepEqual(f.messages.map(m => m.groupEvent && m.body), ["You added Sam to the group.", "Sam left the group."]);
+});
+
 test("live receipt and confirmed send finish while an older history request remains blocked", async t => {
   const history = deferred<any>();
   const f = await fixture(t, async (method, args) => method === "history" ? history.promise : { messageId: args.messageId, timestamp: "1790000000000" });

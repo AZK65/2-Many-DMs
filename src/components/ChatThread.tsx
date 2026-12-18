@@ -11,6 +11,7 @@ import {
   useState,
 } from "react";
 import { AnimatePresence, motion } from "motion/react";
+import { TypingIndicator } from "./TypingIndicator";
 import { watchInboxChanges } from "@/lib/live-inbox";
 import { Skeleton } from "skullet/react";
 import { MenuDetails } from "./MenuDetails";
@@ -910,6 +911,7 @@ export function ChatThread({
 
     const pending = messages.filter(
       (message) =>
+        !message.groupEvent &&
         message.direction === "in" &&
         Boolean(message.body.trim()) &&
         !message.translatedBody &&
@@ -2999,15 +3001,15 @@ export function ChatThread({
               className="inline-block h-1.5 w-1.5 rounded-full"
               style={{ backgroundColor: platform.bg }}
             />
-            <span className="shrink-0">{platform.label} ·</span>
+            <span className="thread-platform shrink-0">{platform.label} ·</span>
             {conversation.isGroup && conversation.groupPreview?.count ? (
               <button type="button" onClick={onOpenContact}
-                aria-label={`View ${conversation.groupPreview.count} people seen in this group`}
+                aria-label={`View ${conversation.groupPreview.count} ${conversation.groupPreview.count === 1 ? "person" : "people"} seen in this group`}
                 title="People from synced messages. Open to see their profiles."
                 className="min-w-0 truncate rounded text-left transition-colors duration-200 ease-[cubic-bezier(0.32,0.72,0,1)] hover:text-accent focus:outline-none focus-visible:ring-2 focus-visible:ring-accent">
-                {groupPeopleLabel(conversation.groupPreview)}
+                <TypingIndicator chat={conversation} live>{groupPeopleLabel(conversation.groupPreview)}</TypingIndicator>
               </button>
-            ) : <span className="truncate">{conversation.contact.handle}</span>}
+            ) : <span className="truncate"><TypingIndicator chat={conversation} live>{conversation.contact.handle}</TypingIndicator></span>}
             {conversation.account?.label && (
               <span
                 title="The account you're messaging from"
@@ -3457,6 +3459,12 @@ export function ChatThread({
                     <span className="h-px flex-1 bg-slate-100 dark:bg-neutral-800" />
                   </motion.div>
                 )}
+                {m.groupEvent ? (
+                  <p data-message-id={m.id}
+                    className={`mx-auto my-4 max-w-lg break-words px-4 text-center text-xs leading-5 text-slate-500 dark:text-neutral-400 ${focused ? "rounded-lg ring-2 ring-accent" : ""}`}>
+                    {m.body} <time className="whitespace-nowrap tabular-nums" dateTime={m.createdAt}>· {clockTime(m.createdAt)}</time>
+                  </p>
+                ) : (
                 <motion.div
                   data-message-id={m.id}
                   data-direction={inbound ? "in" : "out"}
@@ -3933,6 +3941,7 @@ export function ChatThread({
                     </div>
                   )}
                 </motion.div>
+                )}
               </Fragment>
             );
           })}

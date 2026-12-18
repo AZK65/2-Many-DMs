@@ -1,3 +1,4 @@
+import { membershipBody } from "../group-events";
 import path from "node:path";
 import { addBaileysGroupMember } from "../group-member-transports";
 import fs from "node:fs";
@@ -131,6 +132,7 @@ function quotedMessagePreview(message: any): string {
 }
 
 export class WhatsAppBaileysAdapter implements Adapter {
+  onTyping?: Adapter["onTyping"];
   platform = "whatsapp" as const;
   private sock?: ReturnType<typeof makeWASocket>;
   private state: AdapterStatus["state"] = "starting";
@@ -425,6 +427,16 @@ export class WhatsAppBaileysAdapter implements Adapter {
       }
     });
 
+    sock.ev.on("presence.update", ({ id, presences }) => {
+      if (generation !== this.connectionGeneration || this.stopped || (!isIndividual(id) && !isGroup(id))) return;
+      for (const [jid, presence] of Object.entries(presences)) {
+        const actor = jidNormalizedUser(jid);
+        if (this.selfJids.has(actor) || !isIndividual(actor)) continue;
+        this.onTyping?.({ chat: jidNormalizedUser(id), actor, name: this.contacts.get(actor),
+          active: presence.lastKnownPresence === "composing" });
+      }
+    });
+
     // Live messages (and our own echoed sends, fromMe).
     sock.ev.on("messages.upsert", async ({ messages, type, requestId }: any) => {
       if (generation !== this.connectionGeneration || this.stopped) return;
@@ -644,9 +656,27 @@ export class WhatsAppBaileysAdapter implements Adapter {
   private async toInbound(msg: any, downloadMedia = true): Promise<InboundMessage | null> {
     const jid: string | undefined = msg.key?.remoteJid;
     if (isSkippable(jid) || (!isIndividual(jid) && !isGroup(jid))) return null;
-    if (!msg.message) return null; // protocol/empty
     const group = isGroup(jid);
     const norm = jidNormalizedUser(jid!);
+    const stub = proto.WebMessageInfo.StubType;
+    const action = msg.messageStubType === stub.GROUP_PARTICIPANT_ADD ? "add"
+      : msg.messageStubType === stub.GROUP_PARTICIPANT_REMOVE ? "remove"
+      : msg.messageStubType === stub.GROUP_PARTICIPANT_LEAVE ? "leave"
+      : [stub.GROUP_PARTICIPANT_INVITE, stub.GROUP_PARTICIPANT_ADD_REQUEST_JOIN].includes(msg.messageStubType) ? "join" : null;
+    let event: string | undefined;
+    if (group && action && msg.key.id) {
+      // Live stubs carry JSON participant records. History can contain bare JIDs.
+      const people = (msg.messageStubParameters || []).flatMap((raw: string) => {
+        let value: any;
+        try { value = JSON.parse(raw); } catch { value = raw; }
+        const id = jidNormalizedUser(value?.id || (typeof value === "string" ? value : ""));
+        return isIndividual(id) ? [id] : [];
+      });
+      const actor = jidNormalizedUser(msg.key.participant || msg.participant || "");
+      event = membershipBody(action, actor, people, id =>
+        this.selfJids.has(id) ? "You" : this.contacts.get(id) || (id === actor && msg.pushName) || undefined);
+    }
+    if (!msg.message && !event) return null;
     const number = numberFromJid(norm);
     // Cache the sender's display name from live 1:1 traffic — for @lid privacy
     // chats and history (which lack names) this is the only source. In groups
@@ -662,12 +692,12 @@ export class WhatsAppBaileysAdapter implements Adapter {
         /* no access / left the group */
       }
     }
-    const normalizedMessage = normalizeMessageContent(msg.message) || msg.message;
+    const normalizedMessage = normalizeMessageContent(msg.message) || msg.message || {};
     const contentType = getContentType(normalizedMessage);
-    const body = extractText(normalizedMessage);
+    const body = event || extractText(normalizedMessage);
     const mt = mediaTypeFromContent(contentType);
 
-    // Group membership, shared-history and encryption notices arrive as
+    // Other shared-history and encryption notices arrive as
     // protocol messages. They have a message envelope but no user-visible text
     // or media; importing them creates blank chat bubbles.
     if (!body && !mt) return null;
@@ -714,6 +744,8 @@ export class WhatsAppBaileysAdapter implements Adapter {
       },
       isGroup: group,
     };
+
+    if (event) return { ...base, groupEvent: true };
 
     const messageContent = contentType
       ? (normalizedMessage as any)?.[contentType]

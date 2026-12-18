@@ -131,6 +131,18 @@ func (b *bridge) emit(v any) {
 	_ = json.NewEncoder(b.output).Encode(v)
 }
 func (b *bridge) event(ctx context.Context, evt types.TwitterEvent) bool {
+	historical := ctx.Value(historicalKey{}) == true
+	switch e := evt.(type) {
+	case *types.XChatTyping:
+		if !historical && e.ActivityType == payload.MessageActivityTypeTyping {
+			b.emit(map[string]any{"event": "typing", "conversationId": e.ConversationID, "actor": e.SenderID})
+		}
+		return true
+	case *types.ParticipantsJoin:
+		return b.deliver(ctx, map[string]any{"event": "join", "membership": e, "historical": historical})
+	case *types.ParticipantsLeave:
+		return b.deliver(ctx, map[string]any{"event": "leave", "membership": e, "historical": historical})
+	}
 	msg, ok := evt.(*types.Message)
 	if !ok {
 		if unsupported, ok := evt.(*types.XChatUnsupportedMessage); ok {

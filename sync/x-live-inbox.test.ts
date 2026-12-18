@@ -256,3 +256,18 @@ test("new activity during a repair cannot start another early pacing timer", asy
     clearTimeout(adapter.automaticRepairTimer);
   }
 });
+
+test("visible typing previews are transient and clear when the inbox preview returns", async () => {
+  const { adapter, saved } = fixture();
+  const updates: any[] = [];
+  adapter.onTyping = (event: unknown) => updates.push(event);
+  adapter.scrapeConversations = async () => [conversation("live", "Sam\nis typing …")];
+  await adapter.syncLivePreviews();
+  assert.equal(saved.length, 0);
+  assert.equal(updates[0].name, "Sam");
+  assert.equal(updates[0].active, true);
+  adapter.scrapeConversations = async () => [conversation("live", "Here")];
+  await adapter.syncLivePreviews();
+  assert.equal(updates[1].active, false);
+  assert.equal(saved.length, 1);
+});

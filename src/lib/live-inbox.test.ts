@@ -63,3 +63,19 @@ test("disconnection uses fallback polling and returning to the tab refreshes imm
   assert.equal(calls, 3);
   stop(); await f.flush(30_000); assert.equal(calls, 3);
 });
+
+test("typing does not reload messages and a broken stream clears the active label", async t => {
+  const { typingLabel, typingKey } = await import("./live-typing");
+  const f = fixture(t);
+  let calls = 0;
+  const stop = watchInboxChanges(async () => { calls++; }, 3000);
+  t.after(stop);
+  f.streams[0].dispatchEvent(new MessageEvent("typing", { data: JSON.stringify([
+    { account: "a", chat: "101", name: "Sam", remaining: 6000 },
+  ]) }));
+  await f.flush(100);
+  assert.equal(typingLabel(typingKey("a", "101"), true), "Sam is typing");
+  assert.equal(calls, 0);
+  f.streams[0].onerror!();
+  assert.equal(typingLabel(typingKey("a", "101"), true), "");
+});

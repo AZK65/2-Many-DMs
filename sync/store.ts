@@ -76,7 +76,7 @@ async function persistInboundNow(m: InboundMessage): Promise<string | null> {
       avatarUrl: m.contact.avatarUrl,
       isGroup: !!m.isGroup,
     },
-    update: {
+    update: m.groupEvent ? { isGroup: true } : {
       // Transient platform profile hydration must not erase a saved identity.
       ...((m.platform !== "whatsapp" || !isPlaceholderIdentity(m.contact.name)) &&
         (m.platform !== "x" || !isXPlaceholderIdentity(m.contact.name))
@@ -91,7 +91,7 @@ async function persistInboundNow(m: InboundMessage): Promise<string | null> {
   // For group messages, resolve the member who sent it (their externalKey
   // matches their 1:1 contact when one exists, so tags are shared).
   let senderContactId: string | undefined;
-  if (m.sender) {
+  if (m.sender && !m.groupEvent) {
     const resolvedSenderName = m.sender.name.trim();
     const sc = await prisma.contact.upsert({
       where: { externalKey: m.sender.externalKey },
@@ -223,6 +223,30 @@ async function persistInboundNow(m: InboundMessage): Promise<string | null> {
   const existing = await prisma.message.findUnique({
     where: { externalKey: m.messageExternalId },
   });
+  // Membership is a service event. Keep its native key for history dedupe,
+  // without treating the actor as a speaker or changing the reply obligation.
+  if (m.groupEvent && m.isGroup) {
+    if (existing) {
+      if (existing.conversationId === conversation.id && existing.direction !== "system" &&
+          !existing.deletedAt && !existing.editedAt && !existing.mutationState && !existing.mediaType) {
+        await prisma.message.update({ where: { id: existing.id }, data: {
+          direction: "system", body: m.body, senderContactId: null, deliveryStatus: null, translatedBody: null,
+        } });
+      }
+      return null;
+    }
+    await prisma.$transaction([
+      prisma.message.create({ data: {
+        conversationId: conversation.id, externalKey: m.messageExternalId,
+        body: m.body, direction: "system", createdAt: m.timestamp,
+      } }),
+      prisma.conversation.updateMany({
+        where: { id: conversation.id, lastMessageAt: { lt: m.timestamp } },
+        data: { lastMessageAt: m.timestamp },
+      }),
+    ]);
+    return null;
+  }
   if (existing) {
     // Keep a tombstone so retained/history copies cannot resurrect a deletion.
     // Locally confirmed edits must not be reverted by older history either.

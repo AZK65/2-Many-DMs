@@ -170,6 +170,14 @@ body {
 .thread-options-menu .keyword-alert-panel { position: relative; inset: auto; width: 100%; max-width: 100%; box-shadow: none; }
 .thread-options-menu:has(.keyword-alert-panel) { width: 24rem; }
 .thread-options-menu > button:hover, .thread-options-menu > div > button:hover { @apply bg-slate-100 dark:bg-neutral-800; }
+.thread-header > div.min-w-0 { container-type: inline-size; }
+@container (max-width: 15rem) {
+  .thread-header .thread-platform:has(~ * [data-typing]) { display: none; }
+}
+@container (max-width: 8rem) {
+  .thread-header [data-typing] .typing-detail { display: none; }
+  .thread-header [data-typing] .typing-short { display: inline; }
+}
 .message-bubble { overflow-wrap: anywhere; }
 .message-block { max-width: min(36rem, 88%); }
 @media (max-width: 1100px) {

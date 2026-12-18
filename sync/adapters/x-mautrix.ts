@@ -1,3 +1,4 @@
+import { xMembershipBody } from "../group-events";
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -20,6 +21,7 @@ function members(conversation?: Conversation): Participant[] {
 }
 
 export class XMautrixAdapter implements Adapter {
+  onTyping?: Adapter["onTyping"];
   platform = "x" as const;
   private rpc: MautrixRPC;
   private onMessage?: (message: InboundMessage) => Promise<void>;
@@ -181,6 +183,35 @@ export class XMautrixAdapter implements Adapter {
       this.conversations.set(id, { ...this.conversations.get(id), ...conversation });
       if (!this.jobs.has(id) && !this.completed.has(id)) this.jobs.set(id, { cursor: "", recent: true });
       this.scheduleHistory();
+      return;
+    }
+    if (event.event === "typing" || event.event === "join" || event.event === "leave") {
+      const m = event.membership;
+      const chat = xBrowserConversationId(event.conversationId || m?.conversation_id || "");
+      if (!chat) return;
+      const conversation = this.conversations.get(chat);
+      const name = (id: string) => {
+        if (id === this.userId) return "You";
+        const core = members(conversation).find(p => (p.rest_id || p.result?.rest_id) === id)?.result?.core;
+        return core?.name || core?.screen_name;
+      };
+      if (event.event === "typing") {
+        if (event.actor && event.actor !== this.userId) {
+          const group = conversation?.group_metadata || this.savedContacts.get(chat)?.isGroup || /^g/.test(chat);
+          this.onTyping?.({ chat, actor: group ? event.actor : chat, name: name(event.actor), active: true });
+        }
+        return;
+      }
+      const body = xMembershipBody(m, event.event === "leave", name);
+      if (!m.id || !body || !Number.isFinite(Number(m.time)) || Number(m.time) <= 0) return;
+      const saved = this.savedContacts.get(chat);
+      await this.onMessage!({
+        platform: "x", chatExternalId: chat, messageExternalId: `x:membership:${chat}:${m.id}`,
+        direction: "in", groupEvent: true, isGroup: true, body, timestamp: new Date(Number(m.time)),
+        historical: event.historical, inboxCategory: saved?.inboxCategory,
+        contact: { externalKey: `x:${chat}`, name: saved?.name || conversation?.group_metadata?.group_name || "Group chat",
+          handle: saved?.handle || "Group" },
+      });
       return;
     }
     if (event.event !== "message") return;

@@ -10,7 +10,11 @@ export function GET(req: NextRequest) {
   if (!sameSetupOrigin(req) || req.headers.get("sec-fetch-site") === "cross-site") {
     return new Response(null, { status: 403 });
   }
-  return new Response(inboxEventStream(req.signal), { headers: {
+  return new Response(inboxEventStream(req.signal, undefined, async () => {
+    const url = process.env.SYNC_CONTROL_URL || "http://localhost:4001";
+    const response = await fetch(`${url}/typing`, { cache: "no-store", signal: AbortSignal.timeout(1500) });
+    return response.ok ? response.json() : [];
+  }), { headers: {
     "Content-Type": "text/event-stream",
     "Cache-Control": "private, no-store, no-transform",
     "X-Accel-Buffering": "no",

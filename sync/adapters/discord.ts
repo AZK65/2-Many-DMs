@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { Readable } from "node:stream";
 import { extFromMime, saveMediaStream, MAX_BYTES } from "../media";
 import WebSocket, { type RawData } from "ws";
+import { discordMembership } from "../discord-search-core";
 import { nativeMutationId } from "../../src/lib/message-mutations";
 import type {
   Adapter,
@@ -14,7 +15,7 @@ import type {
 } from "./types";
 
 const API_BASE = "https://discord.com/api/v10";
-const INTENTS = (1 << 0) | (1 << 9) | (1 << 12) | (1 << 15);
+const INTENTS = (1 << 0) | (1 << 9) | (1 << 11) | (1 << 12) | (1 << 14) | (1 << 15);
 const TEXT_CHANNEL_TYPES = new Set([0, 5, 10, 11, 12]);
 
 type DiscordUser = {
@@ -42,6 +43,7 @@ type DiscordAttachment = {
 };
 
 type DiscordMessage = {
+  type?: number;
   id: string;
   channel_id: string;
   guild_id?: string;
@@ -123,6 +125,7 @@ function apiError(status: number, message?: string): Error {
  * impersonate a human account or read that person's private Discord inbox.
  */
 export class DiscordBotAdapter implements Adapter {
+  onTyping?: Adapter["onTyping"];
   platform = "discord" as const;
 
   private readonly token: string;
@@ -486,6 +489,17 @@ export class DiscordBotAdapter implements Adapter {
       this.channels.delete((data as { id: string }).id);
       return;
     }
+    if (event === "TYPING_START") {
+      const { channel_id: chat, user_id: user, member, guild_id } = data as {
+        channel_id: string; user_id: string; guild_id?: string; member?: { nick?: string; user?: DiscordUser };
+      };
+      if (!user || user === this.botUser?.id || !this.canUseChannel(chat)) return;
+      const channel = this.channels.get(chat);
+      const person = member?.user || channel?.recipients?.find(p => p.id === user);
+      this.onTyping?.({ chat, actor: guild_id || channel?.type === 3 ? user : chat, active: true,
+        name: member?.nick || (person ? userName(person) : undefined) });
+      return;
+    }
     if (event === "MESSAGE_CREATE") {
       const message = data as DiscordMessage;
       if (!this.canUseChannel(message.channel_id)) return;
@@ -554,6 +568,7 @@ export class DiscordBotAdapter implements Adapter {
         guild_id: message.guild_id,
       })
     );
+    const event = discordMembership(message, this.botUser?.id);
     const ownMessage = message.author.id === this.botUser?.id;
     const isGuild = Boolean(message.guild_id || channel.guild_id);
     const recipient = channel.recipients?.find((user) => user.id !== this.botUser?.id);
@@ -571,7 +586,8 @@ export class DiscordBotAdapter implements Adapter {
       chatExternalId: message.channel_id,
       messageExternalId: messageKey(message.channel_id, message.id),
       direction: ownMessage ? "out" : "in",
-      body: this.messageBody(message),
+      body: event || this.messageBody(message),
+      groupEvent: event ? true : undefined,
       timestamp: new Date(message.timestamp),
       historical,
       mentionsMe:
@@ -616,13 +632,13 @@ export class DiscordBotAdapter implements Adapter {
           }
         : {
             externalKey: `discord-dm:${message.channel_id}`,
-            name: userName(dmPerson, "Discord DM"),
+            name: channel.type === 3 ? channel.name || "Discord group" : userName(dmPerson, "Discord DM"),
             handle: dmPerson ? `@${dmPerson.username}` : "Discord DM",
             avatarUrl: userAvatar(dmPerson),
           },
       isGroup: isGuild || channel.type === 3,
       sender:
-        isGuild && !ownMessage
+        (isGuild || channel.type === 3) && !ownMessage
           ? {
               externalKey: `discord-user:${message.author.id}`,
               name: message.member?.nick || userName(message.author),

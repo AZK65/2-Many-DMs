@@ -57,6 +57,11 @@ test("adapter keeps actual text and attachments intact and formats real service 
   const service = await adapter.buildMessage(chat, { ...base, action: { className: "MessageActionChatCreate", title: "Studio" } }, opts);
   assert.equal(service.body, "You created the group “Studio”.");
   assert.equal(service.messageExternalId, "telegram:42:1");
+  const addition = await adapter.buildMessage(chat, { ...base, id: 2,
+    action: { className: "MessageActionChatAddUser", users: [8] },
+    _entities: new Map([["8", { firstName: "Sam" }]]) }, opts);
+  assert.equal(addition.groupEvent, true);
+  assert.equal(addition.body, "You added Sam to the group.");
   assert.equal((await adapter.buildMessage(chat, { ...base, message: "Actual text" }, opts)).body, "Actual text");
   const photo = await adapter.buildMessage(chat, { ...base, photo: {}, message: "Caption" }, opts);
   assert.equal(photo.body, "Caption"); assert.equal(photo.media.type, "image");
@@ -92,6 +97,13 @@ test("backfill repairs saved placeholders without duplicates, unread changes or 
     assert.equal(after.id, before.id); assert.equal(after.createdAt.getTime(), before.createdAt.getTime());
     assert.equal(after.body, "Nico joined the group."); assert.equal(after.translatedBody, null);
     assert.equal((await store.prisma.conversation.findFirstOrThrow()).unread, unread);
+    const leave = { ...message, groupEvent: true, messageExternalId: "telegram:42:2", body: "Nico left the group." };
+    assert.equal(await store.persistInbound(leave), null, "membership cannot trigger outreach");
+    await store.persistInbound({ ...leave, historical: true });
+    assert.equal(await store.prisma.message.count({ where: { direction: "system" } }), 1);
+    assert.equal((await store.prisma.conversation.findFirstOrThrow()).unread, unread);
+    assert.ok(await store.persistInbound({ ...leave, groupEvent: false, messageExternalId: "telegram:42:3" }),
+      "identical authored text is still a real incoming message");
   } finally {
     await store?.prisma.$disconnect();
     if (previous === undefined) delete process.env.DATABASE_URL; else process.env.DATABASE_URL = previous;

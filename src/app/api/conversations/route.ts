@@ -33,6 +33,7 @@ async function latestMessageMap(): Promise<Map<string, LatestMessageRow>> {
       m."externalKey" AS "externalKey",
       (SELECT answered."direction" FROM "Message" answered
         WHERE answered."conversationId" = c."id"
+          AND answered."direction" IN ('in', 'out')
           AND (answered."direction" != 'out' OR answered."deliveryStatus" IS NULL OR answered."deliveryStatus" = 'sent')
         ORDER BY answered."createdAt" DESC LIMIT 1) AS "replyDirection"
     FROM "Conversation" c

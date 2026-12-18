@@ -1,4 +1,6 @@
 import "dotenv/config";
+import { TypingState } from "./typing";
+import { publishTypingChange } from "../src/lib/inbox-events";
 import http from "node:http";
 import path from "node:path";
 import { TelegramAdapter } from "./adapters/telegram";
@@ -45,6 +47,7 @@ import { resolveTelegramSession } from "../src/lib/telegram-session";
 import { createHash } from "node:crypto";
 
 // One adapter instance per connected account, keyed by accountId.
+const typing = new TypingState(publishTypingChange);
 const adapters = new Map<string, Adapter>();
 const accountMeta = new Map<string, { platform: string; label: string | null }>();
 const accountVersions = new Map<string, string>();
@@ -466,9 +469,15 @@ async function reconcileAdapters() {
       adapters.set(acc.id, adapter);
       accountVersions.set(acc.id, version);
       accountMeta.set(acc.id, { platform: acc.platform, label: acc.label });
+      adapter.onTyping = update => {
+        if (!shuttingDown && adapters.get(acc.id) === adapter) {
+          typing.update(acc.id, update, acc.platform === "discord" ? 10_000 : 7000);
+        }
+      };
       // Inject this account's id into every inbound message + read event.
       const onMessage = async (m: InboundMessage) => {
         if (shuttingDown || adapters.get(acc.id) !== adapter) return;
+        typing.received(acc.id, m);
         const conversationId = await retention.save(canonicalWhatsAppMessage({ ...m, accountId: acc.id }), persistInbound);
         // Only live inbound messages trigger instant rules. Historical backfill
         // is still imported, but cannot accidentally fire outreach.
@@ -547,6 +556,13 @@ function resolveAdapter(body: {
 function startControlServer(): Promise<void> {
   const port = Number(process.env.SYNC_CONTROL_PORT || 4001);
   controlServer = http.createServer(async (req, res) => {
+      if (req.method === "GET" && req.url === "/typing") {
+        if (!["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress || "") || req.headers.origin || req.headers["sec-fetch-site"]) {
+          res.writeHead(403); return res.end();
+        }
+        res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+        return res.end(JSON.stringify(typing.snapshot()));
+      }
       if (req.url?.split("?")[0] === "/accounts/resync" && ["GET", "POST"].includes(req.method || "")) {
         res.setHeader("Content-Type", "application/json");
         res.setHeader("Cache-Control", "no-store");

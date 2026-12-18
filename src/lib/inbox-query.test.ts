@@ -27,5 +27,7 @@ test("pending, failed and unconfirmed sends keep the incoming reply obligation",
     assert.equal(db.prepare(query).get().replyDirection, "out");
     db.exec("INSERT INTO Message VALUES ('new', 'chat', 'Another question', NULL, 'in', NULL, 'x:3', 3)");
     assert.equal(db.prepare(query).get().replyDirection, "in");
+    db.exec("INSERT INTO Message VALUES ('event', 'chat', 'Ava left the group.', NULL, 'system', NULL, 'telegram:42:4', 4)");
+    assert.equal(db.prepare(query).get().replyDirection, "in");
   } finally { db.close(); }
 });

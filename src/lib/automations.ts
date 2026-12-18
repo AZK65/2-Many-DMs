@@ -169,7 +169,7 @@ export async function matchConversations(cfg: MatchConfig) {
     where,
     include: {
       contact: true,
-      messages: { orderBy: { createdAt: "desc" }, take: 10 },
+      messages: { where: { direction: { in: ["in", "out"] } }, orderBy: { createdAt: "desc" }, take: 10 },
     },
     orderBy: { lastMessageAt: "asc" },
     take: 500,
