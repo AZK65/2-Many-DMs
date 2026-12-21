@@ -1,6 +1,5 @@
 // Executed in XChat's page. Keep self-contained (no closures/imports).
-export function readXMessageDom() {
-  const root = document.querySelector<HTMLElement>('[data-testid="xchatEmbedRoute"]')?.shadowRoot ?? document;
+export function readXMessageDom(root: Document | ShadowRoot = document.querySelector<HTMLElement>('[data-testid="xchatEmbedRoute"]')?.shadowRoot ?? document) {
   const timeline = root.querySelector('[data-testid="dm-conversation-content"]') || root.querySelector('[data-testid="dm-message-list-container"]') || root;
   const list = root.querySelector('[data-testid="dm-message-list"]') || root.querySelector('[data-testid="dm-message-list-container"]');
   const rect = list?.getBoundingClientRect();

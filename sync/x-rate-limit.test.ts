@@ -63,6 +63,7 @@ function connectorHarness() {
       isClosed: () => false,
       browser: () => browser,
       bringToFront: async () => {},
+      evaluateHandle: async () => ({ dispose: async () => {} }),
       $: async () => null,
       goto: async function (target: string) { this.navigations.push(target); url = target; },
     };

@@ -3,9 +3,8 @@ export type XSendConfirmation =
   | { kind: "accepted" }
   | false;
 
-// Composer clearing is only provisional acceptance. Allow a short paint grace
-// for the native ID, but don't hold the send queue for the full 8–12s timeout.
-// The warm-page observer and normal history repair can provide the ID later.
+// Composer clearing is not confirmation. Keep watching for a native receipt
+// through the bounded window; callers must leave a missing receipt uncertain.
 // This polls local DOM only: no reloads, extra X requests, or repeat sends.
 export async function waitForXSendConfirmation(
   read: () => Promise<XSendConfirmation>,
@@ -19,8 +18,7 @@ export async function waitForXSendConfirmation(
     const result = await read();
     if (result && result.kind === "message") return result;
     if (result && result.kind === "accepted") acceptedAt ??= clock();
-    if (acceptedAt !== undefined && clock() - acceptedAt >= 600) return { kind: "accepted" };
-    await pause(150);
+    await pause(Math.min(150, Math.max(0, deadline - clock())));
   }
   return acceptedAt !== undefined ? { kind: "accepted" } : false;
 }

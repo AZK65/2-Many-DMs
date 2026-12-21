@@ -38,11 +38,11 @@ test("X never confirms an unobserved send", async () => {
   assert.equal(await waitForXSendConfirmation(f.read, 1000, f.clock, f.pause), false);
 });
 
-test("accepted sends release the queue in 600ms, not the 8/12-second native-ID timeout", async () => {
+test("a cleared composer alone waits for the full native receipt window", async () => {
   for (const timeout of [8000, 12000]) {
     const f = fixture([{ kind: "accepted" }]);
     assert.deepEqual(await waitForXSendConfirmation(f.read, timeout, f.clock, f.pause), { kind: "accepted" });
-    assert.equal(f.clock(), 600);
+    assert.equal(f.clock(), timeout);
   }
 });
 

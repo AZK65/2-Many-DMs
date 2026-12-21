@@ -6,14 +6,14 @@ import { focusXComposer } from "./x-composer";
 
 // Synthetic native DOM only. All traffic is intercepted; these tests cannot
 // access an account or send to X.
-async function fixture(browser: Browser, delayMs = 0) {
+async function fixture(browser: Browser, delayMs = 0, unlabelled = false) {
   const page = await browser.newPage();
   await page.setRequestInterception(true);
   page.on("request", request => {
     if (request.resourceType() !== "document") { void request.abort(); return; }
-    void request.respond({ contentType: "text/html", body: `<!doctype html><div data-testid="xchatEmbedRoute"></div><script>
+    void request.respond({ contentType: "text/html", body: `<!doctype html><div id="chat-host" ${unlabelled ? "" : 'data-testid="xchatEmbedRoute"'}></div><script>
       window.sends=0;
-      const root=document.querySelector('[data-testid="xchatEmbedRoute"]').attachShadow({mode:'open'});
+      const root=document.querySelector('#chat-host').attachShadow({mode:'open'});
       root.innerHTML='<div data-testid="dm-message-list"></div>';
       function mount(){
         const box=document.createElement('div');
@@ -103,15 +103,33 @@ test("a browser error after mouse dispatch stays uncertain and never repeats Sen
   } finally { await browser.close(); }
 });
 
+test("clearing the draft without a native message never reports sent or repeats Send", async () => {
+  const browser = await puppeteer.launch({ channel: "chrome", headless: true });
+  try {
+    const page = await fixture(browser, 0, true);
+    await page.waitForSelector('pierce/textarea');
+    await page.evaluate(() => {
+      const root = document.querySelector('#chat-host')!.shadowRoot!;
+      root.querySelector('button')!.onclick = () => {
+        Reflect.set(window, 'sends', Number(Reflect.get(window, 'sends')) + 1);
+        root.querySelector('textarea')!.value = '';
+      };
+    });
+    const adapter = Object.assign(Object.create(XAdapter.prototype), { assertNotCoolingDown() {}, nativeMessageTimes: new Map() }) as any;
+    await assert.rejects(adapter.sendFromOpenConversation(page, '111-222', 'Unconfirmed fixture'), /waiting for X acceptance failed.*did not return a message confirmation/);
+    assert.equal(await page.evaluate(() => Reflect.get(window, 'sends')), 1);
+  } finally { await browser.close(); }
+});
+
 test("request replies accept once, then send from the stable regular conversation", async () => {
   const browser = await puppeteer.launch({ channel: "chrome", headless: true });
   try {
-    const sendPage = await fixture(browser);
+    const sendPage = await fixture(browser, 0, true);
     await sendPage.evaluate(() => history.replaceState({}, "", "/i/chat/333-444"));
-    const requestPage = await fixture(browser);
+    const requestPage = await fixture(browser, 0, true);
     await requestPage.evaluate(() => {
       history.replaceState({}, "", "/i/chat/requests");
-      const root = document.querySelector('[data-testid="xchatEmbedRoute"]')!.shadowRoot!;
+      const root = document.querySelector('#chat-host')!.shadowRoot!;
       root.innerHTML = '<a href="/i/chat/requests/111-222">Request</a>';
       root.querySelector("a")!.onclick = event => {
         event.preventDefault();
@@ -140,4 +158,19 @@ test("request replies accept once, then send from the stable regular conversatio
     assert.equal(restored, 1);
     assert.equal(adapter.busy, false);
   } finally { await browser.close(); }
+});
+
+test("a request loading failure stops before Send instead of pretending it was accepted", async () => {
+  let restored = 0;
+  const adapter = Object.assign(Object.create(XAdapter.prototype), {
+    ensureReady: async () => {}, pageRun: 0,
+    sendPage: { url: () => 'https://x.com/i/chat', $: async () => null }, requestPage: {},
+    openRequestConversation: async () => { throw new Error('X request conversation link disappeared'); },
+    openGeneralConversation: async () => { assert.fail('must not skip acceptance'); },
+    sendFromOpenConversation: async () => { assert.fail('must not send'); },
+    restoreRequestList: async () => { restored++; },
+  }) as any;
+  await assert.rejects(adapter.performSend('111-222', 'Fixture', undefined, { inboxCategory: 'spam' }), /preparing message failed/);
+  assert.equal(restored, 1);
+  assert.equal(adapter.busy, false);
 });

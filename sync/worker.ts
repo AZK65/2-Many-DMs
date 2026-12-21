@@ -37,6 +37,7 @@ import { MessageMutations } from "./message-mutations";
 import { GroupMembership } from "./group-membership";
 import { acquireWorkerLocks } from "./worker-lock";
 import { recordDeliveryReceipt } from "./delivery-receipt";
+import { publishInboxChange } from "../src/lib/inbox-events";
 import { DeliveryAttempts } from "./delivery-attempts";
 import { MessageRetention, canonicalWhatsAppMessage } from "./retention";
 import fs from "node:fs";
@@ -178,6 +179,7 @@ async function markDeliverySent(
   }).catch((error) =>
     console.error("[sync] sent message but conversation summary update failed:", error)
   );
+  publishInboxChange();
 }
 
 async function markDeliveryProblem(
@@ -204,6 +206,7 @@ async function markDeliveryProblem(
           : detail.slice(0, 500),
     },
   });
+  publishInboxChange();
 }
 
 function trackedSend(
@@ -249,7 +252,7 @@ function trackedSend(
                   deliveryError:
                     `${adapter.platform === "x" ? "X" : "WhatsApp"} accepted the send, but did not return its final message confirmation. Check the native app before retrying.`,
                 },
-              }).catch((error) =>
+              }).then(result => { if (result.count) publishInboxChange(); }).catch((error) =>
                 console.error(
                   `[${adapter.platform}] delivery echo watchdog failed:`,
                   error
@@ -279,7 +282,7 @@ function trackedSend(
             deliveryError:
               "The platform did not confirm delivery. Check the native app before retrying.",
           },
-        }).catch((error) =>
+        }).then(result => { if (result.count) publishInboxChange(); }).catch((error) =>
           console.error("[sync] delivery confirmation watchdog failed:", error)
         );
       }, 45_000);

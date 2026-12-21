@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { accountStoragePath, xSessionCookies } from "../account-session";
 import type { Browser, Page } from "puppeteer";
@@ -17,6 +17,7 @@ import { isXChatPin, type XUnlockState } from "../../src/lib/x-unlock-state";
 import { mergeXHistory, orderXMinuteMessages, parseXDate, parseXMessageInfoDate, stableXInboxDate, xInboxDateIsEstimate, xSnowflakeDate, xHistoryMatchesPreview, xMediaPreviewExpectation, type XLatestPreview } from "../x-history";
 import { prisma, reconcileXConversationTime, repairXContactIdentity } from "../store";
 import { xProfileAvatar } from "../x-contact-identity";
+import { evaluateXChat } from "../x-chat-dom";
 import { scrollXSurface } from "../x-dom-scroll";
 import { readXMessageDom, readXAttachmentBytes } from "../x-message-dom";
 import { focusXComposer, X_COMPOSER_SELECTOR } from "../x-composer";
@@ -1389,10 +1390,7 @@ export class XAdapter implements Adapter {
           this.markLocked("no-passcode");
           return;
         }
-        const diagnostic = await this.page.evaluate(() => {
-          const root =
-            document.querySelector<HTMLElement>('[data-testid="xchatEmbedRoute"]')
-              ?.shadowRoot ?? document;
+        const diagnostic = await evaluateXChat(this.page, (root) => {
           return {
             url: location.href,
             body: `${document.body?.innerText || ""}\n${
@@ -1727,17 +1725,14 @@ export class XAdapter implements Adapter {
   ): Promise<ScrapedConversation[]> {
     if (!page || page.isClosed()) return [];
     if (discover) {
-      await page.evaluate(scrollXSurface, { kind: "inbox", direction: "start", category: inboxCategory } as const);
+      await evaluateXChat(page, scrollXSurface, { kind: "inbox", direction: "start", category: inboxCategory } as const);
       await delay(200);
     }
     const found = new Map<string, ScrapedConversation>();
     for (let round = 0; round <= scrollRounds; round++) {
       this.assertNotCoolingDown();
       if (this.stopping || this.outboundPending > 0) break;
-      const visible = await page.evaluate((category) => {
-        const root =
-          document.querySelector<HTMLElement>('[data-testid="xchatEmbedRoute"]')
-            ?.shadowRoot ?? document;
+      const visible = await evaluateXChat(page, (category, root) => {
         const selector =
           category === "spam"
             ? 'a[href^="/i/chat/requests/"]'
@@ -1825,12 +1820,12 @@ export class XAdapter implements Adapter {
         }
       }
       if (round === scrollRounds) break;
-      const nextOffset = await page.evaluate(scrollXSurface, { kind: "inbox", direction: "older", category: inboxCategory, resume: discover && round === 0 ? this.discoveryOffsets[inboxCategory] : null } as const);
+      const nextOffset = await evaluateXChat(page, scrollXSurface, { kind: "inbox", direction: "older", category: inboxCategory, resume: discover && round === 0 ? this.discoveryOffsets[inboxCategory] : null } as const);
       if (discover && nextOffset) this.discoveryOffsets[inboxCategory] = nextOffset.end ? 0 : nextOffset.offset;
       await delay(500);
     }
     if (scrollRounds > 0) {
-      await page.evaluate(scrollXSurface, { kind: "inbox", direction: "start", category: inboxCategory } as const);
+      await evaluateXChat(page, scrollXSurface, { kind: "inbox", direction: "start", category: inboxCategory } as const);
       await delay(200);
     }
     return [...found.values()];
@@ -1891,7 +1886,7 @@ export class XAdapter implements Adapter {
         }
       }
       if (jumpedToLatest) await delay(300);
-      await page.evaluate(scrollXSurface, { kind: "messages", direction: "newer" } as const);
+      await evaluateXChat(page, scrollXSurface, { kind: "messages", direction: "newer" } as const);
       await delay(300);
     }
     // The list container appears before the encrypted message contents. Give
@@ -1929,7 +1924,7 @@ export class XAdapter implements Adapter {
       if (this.stopping || this.outboundPending > 0) throw new Error("X history paused for a send; retrying later");
       const jump = xchatSelector('[data-testid="dm-scroll-to-bottom-button"]');
       if (await page.$(jump)) await page.click(jump).catch(() => null);
-      await page.evaluate(scrollXSurface, { kind: "messages", direction: "newer" } as const);
+      await evaluateXChat(page, scrollXSurface, { kind: "messages", direction: "newer" } as const);
       await delay(1000);
       windows.push(await this.readMessageWindow(page, windowOptions));
     }
@@ -1959,7 +1954,7 @@ export class XAdapter implements Adapter {
       }
       if (range?.sinceTimestamp && collected.some((message) => message.timestamp && message.timestamp <= range.sinceTimestamp!)) break;
       if (range && !range.targetId && !range.sinceTimestamp && collected.filter((message) => message.timestamp && (!range.beforeTimestamp || message.timestamp < range.beforeTimestamp)).length >= range.count) break;
-      const position = await page.evaluate(scrollXSurface, { kind: "messages", direction: "older" } as const);
+      const position = await evaluateXChat(page, scrollXSurface, { kind: "messages", direction: "older" } as const);
       await delay(1200);
       const window = await this.readMessageWindow(page, windowOptions);
       const before = new Set(windows.flat().map((message) => message.id));
@@ -1969,8 +1964,7 @@ export class XAdapter implements Adapter {
     }
     const messages = mergeXHistory(windows);
     if (range?.latest && !xHistoryMatchesPreview(messages, range.latest)) {
-      const surface = await page.evaluate(() => {
-        const root = document.querySelector<HTMLElement>('[data-testid="xchatEmbedRoute"]')?.shadowRoot ?? document;
+      const surface = await evaluateXChat(page, (root) => {
         const scroller = root.querySelector<HTMLElement>('[data-testid="dm-message-scroller"]');
         return { visibility: document.visibilityState, scrollTop: scroller?.scrollTop, scrollHeight: scroller?.scrollHeight, clientHeight: scroller?.clientHeight };
       });
@@ -1985,7 +1979,7 @@ export class XAdapter implements Adapter {
   }
 
   private async readMessageWindow(page: Page, options: { passive?: boolean; skipMedia?: boolean; nativeTimeBudget?: { remaining: number }; onWindow?: (messages: ScrapedMessage[]) => Promise<void> } = {}): Promise<ScrapedMessage[]> {
-    const rows = await page.evaluate(readXMessageDom);
+    const rows = await evaluateXChat(page, readXMessageDom);
     const now = Date.now();
     const messages: ScrapedMessage[] = [];
     let infoReads = 0;
@@ -2131,7 +2125,7 @@ export class XAdapter implements Adapter {
       await page.goto(listUrl, { waitUntil: "domcontentloaded" });
     }
     const linkSelector = `a[href="${targetPath}"]`;
-    await page.evaluate(scrollXSurface, { kind: "inbox", direction: "start", category: "spam" } as const);
+    await evaluateXChat(page, scrollXSurface, { kind: "inbox", direction: "start", category: "spam" } as const);
     const linkDeadline = Date.now() + Math.max(500, linkTimeoutMs);
     let linkReady = false;
     while (Date.now() < linkDeadline) {
@@ -2145,15 +2139,12 @@ export class XAdapter implements Adapter {
       if (linkReady) break;
       // Older requests are virtualized too. Waiting on the first viewport
       // forever cannot expose a link below it; advance the native list.
-      await page.evaluate(scrollXSurface, { kind: "inbox", direction: "older", category: "spam" } as const);
+      await evaluateXChat(page, scrollXSurface, { kind: "inbox", direction: "older", category: "spam" } as const);
       await delay(650);
     }
     if (!linkReady) throw new Error("X request conversation was not found");
     this.assertNotCoolingDown();
-    const clicked = await page.evaluate((path) => {
-      const root =
-        document.querySelector<HTMLElement>('[data-testid="xchatEmbedRoute"]')
-          ?.shadowRoot ?? document;
+    const clicked = await evaluateXChat(page, (path, root) => {
       const link = root.querySelector(`a[href="${path}"]`) as
         | HTMLAnchorElement
         | null;
@@ -2166,17 +2157,9 @@ export class XAdapter implements Adapter {
     let detailReady = false;
     while (Date.now() < detailDeadline) {
       this.assertNotCoolingDown();
-      detailReady = await page
-        .evaluate(
-          (path, selector) => {
-            const root =
-              document.querySelector<HTMLElement>('[data-testid="xchatEmbedRoute"]')
-                ?.shadowRoot ?? document;
-            return location.pathname === path && Boolean(root.querySelector(selector));
-          },
-          targetPath,
-          messageSelector
-        )
+      detailReady = await evaluateXChat(page, (path, selector, root) => {
+        return location.pathname === path && Boolean(root.querySelector(selector));
+      }, targetPath, messageSelector)
         .catch(() => false);
       if (detailReady) break;
       await delay(150);
@@ -2212,26 +2195,16 @@ export class XAdapter implements Adapter {
             await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 15000 });
           }
         }
-        const ready = await page
-          .evaluate(
-            (path, messages, composer, needsComposer) => {
-              if (location.pathname !== path) return false;
-              const root =
-                document.querySelector<HTMLElement>('[data-testid="xchatEmbedRoute"]')
-                  ?.shadowRoot ?? document;
-              const list = root.querySelector(messages);
-              const input = root.querySelector(composer) as HTMLElement | null;
-              if (!list) return false;
-              if (!needsComposer) return true;
-              if (!input) return false;
-              const rect = input.getBoundingClientRect();
-              return rect.width > 0 && rect.height > 0;
-            },
-            targetPath,
-            messageSelector,
-            composerSelector,
-            requireComposer
-          )
+        const ready = await evaluateXChat(page, (path, messages, composer, needsComposer, root) => {
+          if (location.pathname !== path) return false;
+          const list = root.querySelector(messages);
+          const input = root.querySelector(composer) as HTMLElement | null;
+          if (!list) return false;
+          if (!needsComposer) return true;
+          if (!input) return false;
+          const rect = input.getBoundingClientRect();
+          return rect.width > 0 && rect.height > 0;
+        }, targetPath, messageSelector, composerSelector, requireComposer)
           .catch(() => false);
         if (ready) return true;
         await delay(150);
@@ -2258,10 +2231,7 @@ export class XAdapter implements Adapter {
     // group could be read.
     const clicked = conversationId.startsWith("g")
       ? false
-      : await page.evaluate((path) => {
-          const root =
-            document.querySelector<HTMLElement>('[data-testid="xchatEmbedRoute"]')
-              ?.shadowRoot ?? document;
+      : await evaluateXChat(page, (path, root) => {
           const anchor = root.querySelector(`a[href="${path}"]`) as
             | HTMLAnchorElement
             | null;
@@ -2636,10 +2606,11 @@ export class XAdapter implements Adapter {
               }
             }
           } catch (requestError) {
-            // X may promote a request to the regular inbox before the next CRM
-            // sync. The regular route below is the source of truth, so a missing
-            // request row is safe to recover from; genuine browser failures still
-            // surface if the regular conversation cannot be opened.
+            // A missing request can already be accepted. Other failures must
+            // stop before Send, not become a long wait for a general composer.
+            if (!/X request conversation was not found/.test(String(requestError))) {
+              throw new Error(`preparing message failed: ${String(requestError).replace(/^Error:\s*/, "")}`);
+            }
             console.log(
               `[x] request ${chatExternalId} was already promoted or changed: ${String(
                 requestError
@@ -2711,10 +2682,7 @@ export class XAdapter implements Adapter {
       // real UUID in the new bubble; returning that UUID lets the worker and
       // the subsequent inbox echo converge on one local message row.
       const beforeMessageIds = new Set(
-        await page.evaluate(() => {
-          const root =
-            document.querySelector<HTMLElement>('[data-testid="xchatEmbedRoute"]')
-              ?.shadowRoot ?? document;
+        await evaluateXChat(page, (root) => {
           return Array.from(root.querySelectorAll('[data-testid^="message-text-"]'))
             .map((element) =>
               (element.getAttribute("data-testid") || "").replace("message-text-", "")
@@ -2864,19 +2832,15 @@ export class XAdapter implements Adapter {
       const sentAt = Date.now();
       stage = "waiting for X acceptance";
 
-      // XChat clears its controlled composer only after the native Send action
-      // has been accepted. Its outgoing bubble/UUID is often rendered several
-      // seconds later (and sometimes only appears on the inbox echo), so using
-      // that bubble as the only success signal produced false delivery errors.
-      // Prefer the real UUID when it is already available; otherwise return a
-      // unique provisional key which the normal echo reconciliation replaces.
+      // A cleared draft is not a delivery receipt: X may clear it before a
+      // failed mutation returns. Require the new native message ID before
+      // reporting sent; an uncertain attempt is never automatically replayed.
       let confirmedMessage: ScrapedMessage | undefined;
       const isGroupChat = chatExternalId.startsWith("g");
-      let acceptedWithoutId = false;
       const confirmationResult = await waitForXSendConfirmation(async (): Promise<XSendConfirmation> => {
         // One reader for history AND send receipts; otherwise native timestamp
         // wrappers can break receipt matching while history uses clean text.
-        const rows = await page.evaluate(readXMessageDom).catch(() => []);
+        const rows = await evaluateXChat(page, readXMessageDom).catch(() => []);
         const native = rows.reverse().find(row => row.direction === "out" && !beforeMessageIds.has(row.id) &&
           (!body || normalizeXMessageText(row.text) === normalizeXMessageText(body)));
         if (native) return { kind: "message", id: native.id, text: native.text };
@@ -2893,73 +2857,13 @@ export class XAdapter implements Adapter {
           text: confirmationResult.text || body,
           direction: "out",
         };
-      } else if (confirmationResult && confirmationResult.kind === "accepted") {
-        acceptedWithoutId = true;
-      } else {
-        // Even if the richer bubble scan fails, an empty controlled composer
-        // is XChat's native acknowledgement that the trusted Send click was
-        // accepted. Keep this independent of the browser callback so a future
-        // page-script serialization issue cannot turn a successful send into
-        // an error again.
-        const composerValue = await page
-          .$eval(xchatSelector(composerSelector), (element) =>
-            "value" in element
-              ? String((element as HTMLTextAreaElement | HTMLInputElement).value)
-              : element.textContent || ""
-          )
-          .catch(() => null);
-        if (composerValue !== null && !composerValue.trim()) {
-          acceptedWithoutId = true;
-        }
       }
-      if (!confirmedMessage && !acceptedWithoutId) {
-        throw new Error("XChat delivery confirmation timed out after pressing Send");
-      }
-      if (!confirmedMessage && acceptedWithoutId) {
-        // Give X a brief chance to surface a rejection or restored draft.
-        await delay(300);
-        const rejection = await page.evaluate((composer) => {
-          const root =
-            document.querySelector<HTMLElement>('[data-testid="xchatEmbedRoute"]')
-              ?.shadowRoot ?? document;
-          const input = root.querySelector(composer) as
-            | HTMLTextAreaElement
-            | HTMLInputElement
-            | HTMLElement
-            | null;
-          const value = input
-            ? "value" in input
-              ? String(input.value)
-              : input.textContent || ""
-            : "";
-          const visibleAlerts = Array.from(
-            root.querySelectorAll('[role="alert"],[aria-live="assertive"]')
-          ).filter((element) => {
-            const rect = (element as HTMLElement).getBoundingClientRect();
-            return rect.width > 0 && rect.height > 0;
-          });
-          const errorText = visibleAlerts
-            .map((element) => element.textContent || "")
-            .find((text) =>
-              /failed|couldn.t send|not sent|try again|something went wrong/i.test(
-                text
-              )
-            );
-          return {
-            composerEmpty: !value.trim(),
-            errorText: errorText?.trim() || "",
-          };
-        }, composerSelector);
-        if (rejection.errorText) throw new Error(rejection.errorText);
-        if (!rejection.composerEmpty) {
-          throw new Error("XChat restored the draft instead of accepting it");
-        }
+      if (!confirmedMessage) {
+        throw new Error("X did not return a message confirmation after pressing Send");
       }
       if (confirmedMessage) this.nativeMessageTimes.set(confirmedMessage.id, sentAt);
       return {
-        messageExternalId: confirmedMessage
-          ? `x:${confirmedMessage.id}`
-          : `x:${chatExternalId}:pending:${sentAt}:${randomUUID()}`,
+        messageExternalId: `x:${confirmedMessage.id}`,
         timestamp: new Date(sentAt).toISOString(),
       };
     } catch (error) {

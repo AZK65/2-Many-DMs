@@ -3735,9 +3735,9 @@ export function ChatThread({
                           className="inline-flex items-center gap-1 text-[11px] font-semibold opacity-65 transition hover:opacity-100"
                         >
                           <GlobeIcon className="h-3 w-3" />
-                          {m.deliveryStatus === "sending"
-                            ? `Translating to ${m.translationTargetLanguage}…`
-                            : `Sent in ${m.translationTargetLanguage}`}
+                          {deliveryStatus === "sent"
+                            ? `Sent in ${m.translationTargetLanguage}`
+                            : `Translation: ${m.translationTargetLanguage}`}
                           {m.deliveryStatus !== "sending" &&
                             (shownTranslations.has(m.id) ? " · Hide English" : " · View English")}
                         </button>
@@ -3852,11 +3852,11 @@ export function ChatThread({
                     >
                       <time dateTime={m.createdAt}>{clockTime(m.createdAt)}</time>
                       {m.editedAt && !m.deletedAt && <span title={new Date(m.editedAt).toLocaleString()}> · Edited</span>}
-                      {!conversation.isGroup && (deliveryStatus === "sending" || deliveryStatus === "pending") && (
-                        <span className="sr-only"> · Awaiting delivery confirmation</span>
+                      {(deliveryStatus === "sending" || deliveryStatus === "pending") && (
+                        <span title="Waiting for the platform to confirm delivery."> · Confirming…</span>
                       )}
                       {conversation.platform === "x" && deliveryStatus === "sent" && m.externalKey?.includes(":pending:") && (
-                        <span title="X accepted this message. Waiting for its final message confirmation."> · Sent to X</span>
+                        <span title="X has not returned its final message confirmation."> · Confirming…</span>
                       )}
                       {(deliveryStatus === "unconfirmed" || deliveryStatus === "failed") && (
                         <button

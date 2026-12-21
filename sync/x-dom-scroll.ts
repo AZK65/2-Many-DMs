@@ -1,7 +1,6 @@
 // Serialized into the connector's page. Keep this function self-contained.
 // X's test-id often sits on an inner list, not the element with overflow.
-export function scrollXSurface(options: { kind: "inbox" | "messages"; direction: "older" | "newer" | "start"; resume?: number | null; category?: "general" | "spam" }) {
-  const root = document.querySelector<HTMLElement>('[data-testid="xchatEmbedRoute"]')?.shadowRoot ?? document;
+export function scrollXSurface(options: { kind: "inbox" | "messages"; direction: "older" | "newer" | "start"; resume?: number | null; category?: "general" | "spam" }, root: Document | ShadowRoot = document.querySelector<HTMLElement>('[data-testid="xchatEmbedRoute"]')?.shadowRoot ?? document) {
   const fallback = root.querySelector<HTMLElement>(options.kind === "inbox"
     ? options.category === "spam" ? '[data-testid="dm-message-requests-scroller"]' : '[data-testid="dm-conversation-scroller"],[data-testid="dm-message-requests-scroller"]'
     : '[data-testid="dm-message-list-container"],[data-testid="dm-message-list"]');

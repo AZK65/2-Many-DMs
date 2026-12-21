@@ -37,7 +37,7 @@ test("newest readable replies survive a later older-history failure", async () =
 test("full text publishes before attachment downloads; passive reads never download", async () => {
   const { adapter } = fixture();
   const events: string[] = [];
-  const page = { evaluate: async () => [{ id: "native", text: "Full caption at 5:30 PM", direction: "in", dateHints: ["2026-01-01T00:00:00Z"], attachments: [{ type: "image", source: "https://pbs.twimg.com/media/fixture.jpg" }] }] };
+  const page = { evaluateHandle: async () => ({ dispose: async () => {} }), evaluate: async () => [{ id: "native", text: "Full caption at 5:30 PM", direction: "in", dateHints: ["2026-01-01T00:00:00Z"], attachments: [{ type: "image", source: "https://pbs.twimg.com/media/fixture.jpg" }] }] };
   adapter.downloadAttachment = async () => { events.push("download"); return { type: "image", url: "/media/fixture.jpg" }; };
   const rows = await adapter.readMessageWindow(page, { onWindow: async (messages: any[]) => { events.push(messages[0].attachments[0].url ? "media saved" : "text saved"); } });
   assert.deepEqual(events, ["text saved", "download", "media saved"]);
@@ -131,6 +131,7 @@ test("history activates its own page before reading X's virtualized list", async
   adapter.chatPage = {
     bringToFront: async () => { active = true; },
     waitForSelector: async () => {}, $: async () => null,
+    evaluateHandle: async () => ({ dispose: async () => {} }),
     evaluate: async () => null,
   };
   adapter.openGeneralConversation = async () => { assert.equal(active, true); };
