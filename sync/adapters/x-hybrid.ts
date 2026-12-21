@@ -53,8 +53,9 @@ export class XHybridAdapter implements Adapter {
   async unlockChat(pin: string) { if (this.switching) await this.switching; return this.active.unlockChat(pin); }
   async send(chat: string, body: string, media?: OutboundMedia, mentions?: string[], reply?: string, context?: OutboundSendContext): Promise<SentMessage> {
     if (this.switching && this.active === this.primary) await this.switching;
-    // This pilot routes unsupported operations before a send is attempted.
-    if (this.active === this.primary && (media || mentions?.length || reply)) await this.useBrowser();
+    // Request replies must accept the request through X's native flow first.
+    // Route before dispatch: a failed encrypted send cannot safely be replayed.
+    if (this.active === this.primary && (context?.inboxCategory === "spam" || media || mentions?.length || reply)) await this.useBrowser();
     this.sending++;
     try { return await this.active.send(chat, body, media, mentions, reply, context); }
     catch (error) {

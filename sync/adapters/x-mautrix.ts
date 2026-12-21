@@ -508,8 +508,9 @@ export class XMautrixAdapter implements Adapter {
     if (job) { this.requestedHistory.add(chat); this.scheduleHistory(); }
     else if (!this.completed.has(chat)) { this.jobs.set(chat, { cursor: "", recent: true }); this.scheduleHistory(); }
   }
-  async send(chat: string, body: string, media?: OutboundMedia, mentions?: string[], reply?: string, _context?: OutboundSendContext): Promise<SentMessage> {
-    if (media || mentions?.length || reply) throw new MautrixError("unsupported", "prepare");
+  async send(chat: string, body: string, media?: OutboundMedia, mentions?: string[], reply?: string, context?: OutboundSendContext): Promise<SentMessage> {
+    // The hybrid uses the browser's accept-and-send flow for message requests.
+    if (context?.inboxCategory === "spam" || media || mentions?.length || reply) throw new MautrixError("unsupported", "prepare");
     if (this.state !== "ready") throw new MautrixError("not_ready", "prepare");
     this.sendCount++;
     try {

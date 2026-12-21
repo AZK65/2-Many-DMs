@@ -102,3 +102,42 @@ test("a browser error after mouse dispatch stays uncertain and never repeats Sen
     assert.equal(await page.evaluate(() => Reflect.get(window, "sends")), 1);
   } finally { await browser.close(); }
 });
+
+test("request replies accept once, then send from the stable regular conversation", async () => {
+  const browser = await puppeteer.launch({ channel: "chrome", headless: true });
+  try {
+    const sendPage = await fixture(browser);
+    await sendPage.evaluate(() => history.replaceState({}, "", "/i/chat/333-444"));
+    const requestPage = await fixture(browser);
+    await requestPage.evaluate(() => {
+      history.replaceState({}, "", "/i/chat/requests");
+      const root = document.querySelector('[data-testid="xchatEmbedRoute"]')!.shadowRoot!;
+      root.innerHTML = '<a href="/i/chat/requests/111-222">Request</a>';
+      root.querySelector("a")!.onclick = event => {
+        event.preventDefault();
+        history.pushState({}, "", "/i/chat/requests/111-222");
+        root.innerHTML = '<div data-testid="dm-message-list"></div><button data-testid="dm-message-request-accept-button">Accept</button>';
+        root.querySelector("button")!.onclick = event => {
+          Reflect.set(window, "acceptedWithTrustedClick", event.isTrusted);
+          root.innerHTML = '<div data-testid="dm-message-list"></div>';
+        };
+      };
+    });
+    let restored = 0;
+    const adapter = Object.assign(Object.create(XAdapter.prototype), {
+      ensureReady: async () => {}, assertNotCoolingDown() {}, nativeMessageTimes: new Map(),
+      sendPage, requestPage, pageRun: 0,
+      openGeneralConversation: async (page: typeof sendPage, id: string) => {
+        assert.equal(await requestPage.evaluate(() => Reflect.get(window, "acceptedWithTrustedClick")), true);
+        await (XAdapter.prototype as any).openGeneralConversation.call(adapter, page, id);
+      },
+      restoreRequestList: async () => { restored++; },
+    }) as any;
+    const receipt = await adapter.performSend("111-222", "Request reply", undefined, { inboxCategory: "spam" });
+    assert.equal(receipt.messageExternalId, "x:11111111-1111-4111-8111-111111111111");
+    assert.deepEqual(await sendPage.evaluate(() => [Reflect.get(window, "sends"), Reflect.get(window, "sentText")]), [1, "Request reply"]);
+    assert.equal(await requestPage.evaluate(() => Reflect.get(window, "sends")), 0);
+    assert.equal(restored, 1);
+    assert.equal(adapter.busy, false);
+  } finally { await browser.close(); }
+});

@@ -355,6 +355,51 @@ function fakeConnector(overrides: any = {}) {
   return { platform: "x" as const, start: async () => {}, stop: async () => {}, send: async () => ({ messageExternalId: "x:confirmed", timestamp: new Date().toISOString() }), unlockChat: async () => ({ state: "unlocked" as const, updatedAt: Date.now() }), getStatus: () => ({ platform: "x" as const, state: "ready" as const }), ...overrides };
 }
 
+test("request replies use browser acceptance before any primary send", async t => {
+  const order: string[] = [];
+  const context = { inboxCategory: "spam" as const };
+  const receipt = { messageExternalId: "x:accepted-request", timestamp: "2026-12-01T12:00:00.000Z" };
+  const adapter = new XHybridAdapter({ accountId: "fixture", primary: fakeConnector({
+    send: async () => { order.push("primary send"); throw new Error("Request must be accepted first"); },
+    stop: async () => { order.push("primary stopped"); },
+  }), browserFactory: () => fakeConnector({
+    start: async () => { order.push("browser started"); },
+    send: async (...args: unknown[]) => {
+      assert.deepEqual(args, ["100-200", "Request reply", undefined, undefined, undefined, context]);
+      order.push("browser request send");
+      return receipt;
+    },
+  }) });
+  t.after(() => adapter.stop());
+  await adapter.start(async () => {});
+  assert.deepEqual(await adapter.send("100-200", "Request reply", undefined, undefined, undefined, context), receipt);
+  assert.deepEqual(order, ["primary stopped", "browser started", "browser request send"]);
+});
+
+test("accepted chats keep the primary connector and request setup failures do not send", async t => {
+  let primarySends = 0, browserSends = 0, browserStarts = 0;
+  const adapter = new XHybridAdapter({ accountId: "fixture", primary: fakeConnector({
+    send: async () => { primarySends++; return { messageExternalId: "x:general", timestamp: new Date().toISOString() }; },
+  }), browserFactory: () => fakeConnector({
+    start: async () => { browserStarts++; throw new Error("Browser unavailable"); },
+    send: async () => { browserSends++; },
+  }) });
+  t.after(() => adapter.stop());
+  await adapter.start(async () => {});
+  await adapter.send("100-200", "Accepted chat", undefined, undefined, undefined, { inboxCategory: "general" });
+  assert.equal(browserStarts, 0);
+  await assert.rejects(adapter.send("100-300", "Request reply", undefined, undefined, undefined, { inboxCategory: "spam" }), /Browser unavailable/);
+  assert.equal(primarySends, 1);
+  assert.equal(browserSends, 0);
+});
+
+test("direct Mautrix request sends fail before dispatch with a definite prepare error", async t => {
+  const f = await fixture(t, async () => ({ messageId: "must-not-send", timestamp: "1790000000000" }));
+  await assert.rejects(f.adapter.send("100-200", "Request reply", undefined, undefined, undefined, { inboxCategory: "spam" }),
+    error => error instanceof MautrixError && error.stage === "prepare" && !error.uncertain);
+  assert.equal(f.calls.filter(call => call.method === "send").length, 0);
+});
+
 test("automatic attachment recovery never replaces a healthy live connector", async () => {
   let stopped = 0, browsers = 0, recovered = 0;
   const adapter = new XHybridAdapter({ accountId: "fixture", primary: fakeConnector({ stop: async () => { stopped++; } }),
