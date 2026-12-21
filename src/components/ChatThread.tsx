@@ -11,7 +11,7 @@ import {
   useState,
 } from "react";
 import { AnimatePresence, motion } from "motion/react";
-import { TypingIndicator } from "./TypingIndicator";
+import { TypingBubble, TypingIndicator } from "./TypingIndicator";
 import { watchInboxChanges } from "@/lib/live-inbox";
 import { Skeleton } from "skullet/react";
 import { MenuDetails } from "./MenuDetails";
@@ -3945,6 +3945,7 @@ export function ChatThread({
               </Fragment>
             );
           })}
+          <TypingBubble chat={conversation} />
           </>
         )}
         </div>
