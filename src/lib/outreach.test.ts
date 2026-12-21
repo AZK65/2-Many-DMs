@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { runFollowUps } from "./outreach-follow-ups";
 import { change, outreachStore, waitForReceipt } from "./outreach-store";
-import { categoryCounts, deliveryView, domain, matchesStatus, merchantSearch, pastedEntries, preview, readAudience,
+import { categoryCounts, deliveryView, domain, eventCounts, eventsFor, matchesStatus, merchantSearch, pastedEntries, preview, readAudience,
   readyFor, siteCategory, siteLabel, toggleCategory, topSite, writeAudience } from "./outreach";
 
 const entry = pastedEntries("Alex Sample\t+1 (202) 555-0100\talex@example.org\texample.org\t12,345\tMarch 2026\tSample")[0];
@@ -306,13 +306,33 @@ test("audience choices combine categories, statuses and traffic and preserve exi
   assert.deepEqual(toggleCategory(["Services", "Ecom"], "Ecom · Shopify"), ["Services", "Ecom · Shopify"]);
   writeAudience(params, [...both, "Health & beauty"], ["ready", "review"], true);
   assert.deepEqual(readAudience(params), {
-    categories: [...both, "Health & beauty"], statuses: ["ready", "review"], traffic: true,
+    categories: [...both, "Health & beauty"], statuses: ["ready", "review"], events: [], traffic: true,
   });
   writeAudience(params, [], [], false);
   assert.equal(params.toString(), "");
   assert.ok(matchesStatus({ ...entry, stage: "review" }, ["ready", "review"]));
   assert.ok(matchesStatus({ ...entry, stage: "sent", sequence: { status: "waiting", steps: [], index: 0 } }, ["ready", "waiting"]));
   assert.ok(!matchesStatus({ ...entry, stage: "excluded" }, ["review", "ready"]));
+});
+
+test("event names survive import and opt-in, count unique numbers and never imply consent", t => {
+  const { store } = setup(t);
+  const names = ["Meetup", "Summer 1% & Friends"];
+  const [one] = pastedEntries(["Jo", "+12025550109", "", "", "", "", "", "", "", "Meetup; Summer 1% & Friends; Meetup"].join("\t"));
+  const shared = { ...other, people: [one.people[0], { ...entry.people[0], events: ["Meetup"] }] };
+  const state = store.apply(change.parse({ ...audience, entries: [one, shared, entry] }));
+  assert.deepEqual(state.recipients.map(r => r.stage), ["review", "excluded", "review"]);
+  assert.deepEqual(eventsFor(state.recipients[1]), names);
+  assert.deepEqual(eventsFor(state.recipients[2]), []);
+  assert.deepEqual(eventCounts(state.recipients), [[names[0], 2], [names[1], 2]]);
+  const saved = store.apply({ action: "optIns", revision: 1, phones: [one.phone, shared.phone], source: "Signup confirmed by organizer" });
+  assert.deepEqual(saved.recipients.map(r => r.stage), ["ready", "excluded", "review"]);
+  assert.deepEqual(eventsFor(saved.recipients[0]), names);
+  const params = new URLSearchParams();
+  writeAudience(params, ["Ecom"], ["ready"], false, names);
+  assert.deepEqual(readAudience(params), { categories: ["Ecom"], statuses: ["ready"], traffic: false, events: names });
+  writeAudience(params, [], [], false);
+  assert.equal(params.toString(), "");
 });
 
 test("one contact matching two choices is reviewed once and only changes status when claimed", t => {

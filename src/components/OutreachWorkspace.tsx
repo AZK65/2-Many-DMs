@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { motion } from "motion/react";
 import {
-  canReview, categoryCounts, deliveryView, domain, matchesStatus, merchantSearch, pastedEntries, readAudience,
+  canReview, categoryCounts, deliveryView, domain, eventCounts, eventsFor, matchesStatus, merchantSearch, pastedEntries, readAudience,
   sequenceLabels, siteCategory, siteDescription, siteLabel, stageNames, statusFilters, storeTypes, toggleCategory, topSite, writeAudience,
   type Person, type Recipient, type Site, type Snapshot, type Stage, type StatusFilter, type StoreType,
 } from "@/lib/outreach";
@@ -20,7 +20,7 @@ const primary = "inline-flex items-center justify-center gap-2 rounded-lg bg-acc
 const muted = "text-slate-500 dark:text-neutral-400";
 const line = "border-slate-200 dark:border-neutral-800";
 const count = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
-const grid = "grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 px-4 sm:px-6 sm:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)_5rem_7rem]";
+const baseGrid = "grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 px-4 xl:px-6";
 const label = (item: Recipient) => item.people.map(p => p.name).join(" / ");
 const visits = (item: Recipient, category: string[]) => item.people.length === 1 ? topSite(item.people[0], category)?.visits ?? -1 : -1;
 
@@ -101,6 +101,10 @@ function Profile({ person, busy, setCategory, category }: { person: Person; busy
     <div>
       <h3 className="break-words text-xl font-semibold tracking-tight">{person.name}</h3>
       {person.company && <p className={`mt-1 break-words text-sm ${muted}`}>{person.company}</p>}
+      {!!person.events?.length && <div className="mt-3 break-words text-sm">
+        <h4 className={`mb-1 text-xs font-medium ${muted}`}>{person.events.length === 1 ? "Event" : "Events"}</h4>
+        {person.events.map(event => <p key={event}>{event}</p>)}
+      </div>}
     </div>
     <div>
       <h4 className={`mb-1 flex items-center gap-2 text-xs font-medium ${muted}`}><MailIcon className="h-4 w-4" />Email</h4>
@@ -184,7 +188,7 @@ function Import({ save, busy }: { save: (command: unknown) => void; busy: boolea
     <p className={`text-sm ${muted}`}>Create a separate audience for this workspace. Importing contacts does not open chats or send messages.</p>
     <label className="block text-sm">Campaign name<input required maxLength={70} className={`${field} mt-2 w-full`} value={name} onChange={e => setName(e.target.value)} /></label>
     <label className="block text-sm">Paste rows from a spreadsheet without headers
-      <span className={`my-2 block text-xs leading-5 ${muted}`}>Start with name and international phone number (+country code). Optional columns in order are email, website, monthly visits, month, company, website category and store type. For Ecom, use Shopify, WooCommerce or Brand owner. Use one row per number.</span>
+      <span className={`my-2 block text-xs leading-5 ${muted}`}>Start with name and international phone number (+country code). Optional columns in order are email, website, monthly visits, month, company, website category, store type and event. For Ecom, use Shopify, WooCommerce or Brand owner. Separate multiple events with semicolons. Use one row per number.</span>
       <textarea required rows={7} className={`${field} w-full`} value={input} onChange={e => setInput(e.target.value)} />
     </label>
     {error && <p role="alert" className="text-sm text-red-600 dark:text-red-400">{error}</p>}
@@ -228,7 +232,7 @@ export function OutreachWorkspace() {
   const [busy, setBusy] = useState(false);
   const [search, setSearch] = useState("");
   const [audience, setAudience] = useState(() => readAudience(new URLSearchParams()));
-  const { categories: selectedCategories, statuses, traffic } = audience;
+  const { categories: selectedCategories, statuses, traffic, events } = audience;
   const [running, setRunning] = useState(false);
   const [sort, setSort] = useState<"name" | "traffic">("name");
   const [phone, setPhone] = useState("");
@@ -252,7 +256,7 @@ export function OutreachWorkspace() {
     const next = { ...audience, ...changes };
     setAudience(next);
     const url = new URL(window.location.href);
-    writeAudience(url.searchParams, next.categories, next.statuses, next.traffic);
+    writeAudience(url.searchParams, next.categories, next.statuses, next.traffic, next.events);
     window.history.replaceState(window.history.state, "", url);
   }
   const [now, setNow] = useState(Date.now);
@@ -294,6 +298,11 @@ export function OutreachWorkspace() {
     };
   }, [busy, compose, running, campaign]);
   const categories = useMemo(() => categoryCounts(campaign?.recipients || []), [campaign]);
+  const registrations = useMemo(() => eventCounts(campaign?.recipients || []), [campaign]);
+  const hasEvents = registrations.length > 0;
+  const grid = baseGrid + (hasEvents
+    ? " sm:grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)_minmax(0,1.1fr)_4.75rem_6.5rem]"
+    : " sm:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)_5rem_7rem]");
   const quickFilter = (!selectedCategories.length || (selectedCategories.length === 1 && selectedCategories[0] === "Ecom"))
     ? merchantSearch(search) : "";
   const category = useMemo(() => quickFilter ? [quickFilter] : selectedCategories, [quickFilter, selectedCategories]);
@@ -302,23 +311,25 @@ export function OutreachWorkspace() {
     changeAudience({ categories: values });
   }
   const audienceLabel = [
-    ...category, ...statuses.map(status => statusFilters[status]), ...(traffic ? ["Has traffic estimate"] : []),
+    ...category, ...events, ...statuses.map(status => statusFilters[status]), ...(traffic ? ["Has traffic estimate"] : []),
   ].join(", ");
   const filtered = useMemo(() => {
     const query = quickFilter ? "" : search.trim().toLowerCase();
     const digits = /^[+\d .()-]+$/.test(query) ? query.replace(/\D/g, "") : "";
     return (campaign?.recipients || []).filter(r =>
       matchesStatus(r, statuses)
+      && (!events.length || eventsFor(r).some(event => events.includes(event)))
       && (!traffic || visits(r, category) >= 0) &&
       (!category.length || r.people.some(p => topSite(p, category))) &&
       (!query || (digits && r.phone.includes(digits)) || r.people.some(p =>
-        [p.name, p.company, ...p.emails, ...p.sites.flatMap(s => [s.url, siteLabel(s)])].join(" ").toLowerCase().includes(query)))
+        [p.name, p.company, ...p.emails, ...(p.events ?? []), ...p.sites.flatMap(s => [s.url, siteLabel(s)])].join(" ").toLowerCase().includes(query)))
     ).sort((a, b) => (sort === "traffic" ? visits(b, category) - visits(a, category) : 0) || label(a).localeCompare(label(b)));
-  }, [campaign, search, statuses, traffic, sort, category, quickFilter]);
+  }, [campaign, search, statuses, events, traffic, sort, category, quickFilter]);
   const current = filtered.find(item => item.phone === phone) || filtered[0];
-  const hasFilters = Number(traffic) + statuses.length + Number(sort !== "name") + category.length;
+  const filterCount = Number(traffic) + statuses.length + category.length + events.length;
+  const hasFilters = filterCount + Number(sort !== "name");
   const clear = () => {
-    changeAudience({ categories: [], statuses: [], traffic: false });
+    changeAudience({ categories: [], statuses: [], events: [], traffic: false });
     setSearch(""); setMobileProfile(false); setSort("name");
   };
   function closeProfile() {
@@ -327,7 +338,7 @@ export function OutreachWorkspace() {
   }
   const [limit, setLimit] = useState(60);
   const list = useRef<HTMLDivElement>(null);
-  useEffect(() => { setLimit(60); list.current?.scrollTo(0, 0); setPhone(""); }, [search, statuses, traffic, sort, category]);
+  useEffect(() => { setLimit(60); list.current?.scrollTo(0, 0); setPhone(""); }, [search, statuses, events, traffic, sort, category]);
   useEffect(() => {
     const id = new URLSearchParams(window.location.search).get("contact");
     const target = id && campaign?.recipients[Number(id)];
@@ -354,7 +365,7 @@ export function OutreachWorkspace() {
             </h1>
             <p className={`col-span-2 row-start-2 break-words text-xs sm:col-span-1 sm:text-sm ${muted}`}>
               {audienceLabel && <span title={audienceLabel} className="font-medium text-slate-800 dark:text-neutral-200">
-                {audienceLabel.length > 65 ? `${category.length + statuses.length + Number(traffic)} audience filters` : audienceLabel} · </span>}
+                {audienceLabel.length > 65 && filterCount > 1 ? `${filterCount} audience filters` : audienceLabel} · </span>}
               {filtered.length} {filtered.length === 1 ? "number" : "numbers"} · {filtered.filter(r => r.stage === "ready").length} ready · {" "}
               {filtered.some(r => r.stage === "sending") && <span role="status">{filtered.filter(r => r.stage === "sending").length} sending · </span>}
               {filtered.filter(r => r.stage === "sent").length} sent
@@ -367,7 +378,7 @@ export function OutreachWorkspace() {
           <div className="flex items-center gap-2 px-4 pb-4 sm:px-6">
             <label className="relative flex min-w-0 flex-1 items-center">
               <SearchIcon className={`absolute left-3 h-4 w-4 ${muted}`} />
-              <input type="search" aria-label="Search audience" className={`${field} w-full pl-9`} placeholder="Search contacts" title="Search by name, company, number, email, website or category" value={search} onChange={e => setSearch(e.target.value)} />
+              <input type="search" aria-label="Search audience" className={`${field} w-full pl-9`} placeholder="Search contacts" title="Search by name, company, number, email, website, category or event" value={search} onChange={e => setSearch(e.target.value)} />
             </label>
             <MenuDetails className="relative shrink-0">
               <summary className={`${button} ${hasFilters ? "bg-accent/10" : ""}`} aria-label={`Filters${hasFilters ? " · " + hasFilters + " active" : ""}`}>
@@ -379,6 +390,11 @@ export function OutreachWorkspace() {
                   choices={[...categories, ...category.filter(name => !categories.some(([label]) => label === name))
                     .map(name => [name, 0] as [string, number])].map(([name, total]) => [name, name, total])}
                   toggle={name => selectCategories(toggleCategory(category, name))} reset={() => selectCategories([])} />
+                {(hasEvents || !!events.length) && <FilterChoices title="Events" selected={events}
+                  choices={[...registrations, ...events.filter(name => !registrations.some(([label]) => label === name))
+                    .map(name => [name, 0] as [string, number])].map(([name, total]) => [name, name, total])}
+                  toggle={name => changeAudience({ events: events.includes(name) ? events.filter(e => e !== name) : [...events, name] })}
+                  reset={() => changeAudience({ events: [] })} />}
                 <FilterChoices title="Campaign status" selected={statuses} focusFirst={!categories.length && !category.length}
                   choices={(Object.keys(statusFilters) as StatusFilter[]).map(status =>
                     [status, statusFilters[status], campaign.recipients.filter(r => matchesStatus(r, [status])).length])}
@@ -405,6 +421,7 @@ export function OutreachWorkspace() {
             <button className="flex items-center gap-1 hover:text-slate-900 dark:hover:text-white active:opacity-70" aria-label="Sort by contact name" onClick={() => setSort("name")}>
               Contacts ({filtered.length}) {sort === "name" && <SortIcon className="h-3 w-3" direction="asc" />}
             </button>
+            {hasEvents && <span className="hidden sm:block">Event</span>}
             <span className="hidden sm:block">Website &amp; category</span>
             <button className="hidden items-center justify-end gap-1 hover:text-slate-900 active:opacity-70 sm:flex dark:hover:text-white" aria-label="Sort by monthly visits"
               onClick={() => setSort(sort === "traffic" ? "name" : "traffic")}>Visits/mo <SortIcon direction={sort === "traffic" ? "desc" : "both"} className="h-3 w-3" /></button>
@@ -413,13 +430,19 @@ export function OutreachWorkspace() {
           <div className="min-h-0 flex-1 overflow-y-auto" ref={list} aria-label="Outreach contacts">
             {filtered.slice(0, limit).map(item => {
               const active = item.phone === current?.phone;
+              const eventNames = eventsFor(item);
               const site = item.people.length === 1 && topSite(item.people[0], category);
               return <button key={item.phone} ref={active ? selected : undefined} aria-pressed={active} onClick={() => {
                 setPhone(item.phone); setMobileProfile(true);
                 if (window.innerWidth < 1024) requestAnimationFrame(() => back.current?.focus());
               }} className={`${grid} w-full border-b py-3 text-left text-sm transition active:bg-accent/15 focus-visible:-outline-offset-2 ${line} ${active ? "lg:bg-accent/10 lg:shadow-[inset_3px_0_0_rgb(var(--accent-rgb))]" : ""} hover:bg-slate-100 dark:hover:bg-neutral-800`}>
                 <span className="min-w-0"><span className="block truncate font-medium">{label(item)}</span>
-                  <span className={`mt-0.5 block truncate text-xs ${muted}`}>{item.phone}</span></span>
+                  <span className={`mt-0.5 block truncate text-xs ${muted}`}>{item.phone}</span>
+                  {!!eventNames.length && <span className={`mt-1 block break-words text-xs sm:hidden ${muted}`}>{eventNames.join(" · ")}</span>}
+                </span>
+                {hasEvents && <span className="hidden min-w-0 space-y-1 break-words text-xs leading-4 sm:block">
+                  {eventNames.length ? eventNames.map(event => <span key={event} className="block">{event}</span>) : "—"}
+                </span>}
                 <span className="hidden min-w-0 sm:block">{site ? <>
                   <span className="block truncate">{domain(site.url)}</span>
                   <span className={`mt-0.5 block break-words text-xs ${muted}`}>{siteDescription(site)}</span>

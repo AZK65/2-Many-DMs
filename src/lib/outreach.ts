@@ -10,6 +10,7 @@ export type Person = {
   name: string;
   company: string;
   emails: string[];
+  events?: string[];
   sites: Site[];
 };
 export type Entry = { phone: string; people: Person[]; note: string; hold: string };
@@ -62,6 +63,18 @@ export function matchesStatus(item: Recipient, filters: StatusFilter[]) {
       && filters.includes(item.sequence.status));
 }
 
+export function eventsFor(entry: Entry) {
+  return [...new Set(entry.people.flatMap(person => person.events ?? []))];
+}
+
+export function eventCounts(recipients: Recipient[]) {
+  const totals = new Map<string, number>();
+  for (const entry of recipients) {
+    for (const event of eventsFor(entry)) totals.set(event, (totals.get(event) ?? 0) + 1);
+  }
+  return [...totals].sort(([a], [b]) => a.localeCompare(b));
+}
+
 export function toggleCategory(selected: string[], value: string) {
   if (selected.includes(value)) return selected.filter(label => label !== value);
   // The entire Ecom audience supersedes its narrower store types, and vice versa.
@@ -75,11 +88,12 @@ export function readAudience(params: URLSearchParams) {
   const categories = params.getAll("category").filter(Boolean).flatMap(label =>
     label === "Ecom" && stores.length ? stores.map(store => "Ecom · " + store) : [label]);
   const statuses = params.getAll("status").filter((value): value is StatusFilter => Object.hasOwn(statusFilters, value));
-  return { categories: [...new Set(categories)], statuses: [...new Set(statuses)], traffic: params.get("traffic") === "1" };
+  const events = [...new Set(params.getAll("event").filter(Boolean))];
+  return { categories: [...new Set(categories)], statuses: [...new Set(statuses)], events, traffic: params.get("traffic") === "1" };
 }
 
-export function writeAudience(params: URLSearchParams, categories: string[], statuses: StatusFilter[], traffic: boolean) {
-  for (const key of ["contact", "category", "store", "status", "traffic"]) params.delete(key);
+export function writeAudience(params: URLSearchParams, categories: string[], statuses: StatusFilter[], traffic: boolean, events: string[] = []) {
+  for (const key of ["contact", "category", "store", "status", "traffic", "event"]) params.delete(key);
   for (const label of categories) {
     if (label.startsWith("Ecom · ")) {
       if (!params.getAll("category").includes("Ecom")) params.append("category", "Ecom");
@@ -87,6 +101,7 @@ export function writeAudience(params: URLSearchParams, categories: string[], sta
     } else params.append("category", label);
   }
   for (const status of statuses) params.append("status", status);
+  for (const event of events) params.append("event", event);
   if (traffic) params.set("traffic", "1");
 }
 
@@ -187,7 +202,8 @@ export function readyFor(entry: Recipient, draft: string, category: CategorySele
 // Pasting spreadsheet cells imports data only. No column can opt someone in.
 export function pastedEntries(input: string): Entry[] {
   return input.trim().split(/\r?\n/).filter(line => line.trim()).map((line, index) => {
-    const [name, number, email, site, visits, month, company, category, store] = line.split("\t").map(s => s.trim());
+    const [name, number, email, site, visits, month, company, category, store, event] = line.split("\t").map(s => s.trim());
+    const events = [...new Set((event || "").split(";").map(s => s.trim()).filter(Boolean))];
     const phone = (number || "").replace(/[\s'().-]/g, "");
     const count = visits ? Number(visits.replace(/,/g, "")) : null;
     const storeType = storeTypes.find(type => type.toLowerCase() === store?.toLowerCase());
@@ -199,6 +215,7 @@ export function pastedEntries(input: string): Entry[] {
       throw new Error(`Check row ${index + 1}. Include a name and international phone number. Visits need a site and month.`);
     }
     return { phone, people: [{ key: phone, name, company: company || "", emails: email ? [email] : [],
+      ...(events.length ? { events } : {}),
       sites: site ? [{ url: /^https?:\/\//i.test(site) ? site : "https://" + site, visits: count, month: month || "",
         ...(category ? { category: category.toLowerCase() === "ecom" ? "Ecom" : category } : {}), ...(storeType ? { storeType } : {}) }] : [],
     }], note: "", hold: "" };

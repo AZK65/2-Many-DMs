@@ -24,6 +24,9 @@ export function OutreachContact({ conversationId }: { conversationId: string }) 
     {match.people.length > 1 ? <p>Shared number · Check the contact list before using these details.</p> :
       match.people.map(person => <div key={person.key} className="space-y-1 break-words">
         <p className="font-medium">{person.name}</p>
+        {!!person.events?.length && <p className="text-xs text-slate-600 dark:text-neutral-300">
+          {person.events.length === 1 ? "Event" : "Events"} · {person.events.join(" · ")}
+        </p>}
         {person.emails.map(email => <p key={email} className="break-all">{email}</p>)}
         {person.sites.map(s => <OutreachSite key={s.url} site={s} />)}
       </div>)}
