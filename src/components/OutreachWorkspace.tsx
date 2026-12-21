@@ -7,8 +7,8 @@ import {
   sequenceLabels, siteCategory, siteDescription, siteLabel, stageNames, statusFilters, storeTypes, toggleCategory, topSite, writeAudience,
   type Person, type Recipient, type Site, type Snapshot, type Stage, type StatusFilter, type StoreType,
 } from "@/lib/outreach";
-import { ArrowLeftIcon, CheckIcon, CopyIcon, FunnelIcon, GlobeIcon, MailIcon, PencilIcon, SearchIcon, SortIcon } from "./icons";
-import { OutreachSite } from "./OutreachSite";
+import { ArrowLeftIcon, FunnelIcon, GlobeIcon, MailIcon, PencilIcon, SearchIcon, SortIcon } from "./icons";
+import { CopyValue, OutreachSite, WebsiteContext } from "./OutreachSite";
 import { WorkspaceHeader } from "./WorkspaceHeader";
 import { PlatformLogo } from "./PlatformLogo";
 import { MenuDetails } from "./MenuDetails";
@@ -38,19 +38,6 @@ function Badge({ stage }: { stage: Stage }) {
     : stage === "review" ? "bg-slate-100 text-slate-600 dark:bg-neutral-800 dark:text-neutral-300"
     : "bg-amber-50 text-amber-900 dark:bg-amber-400/10 dark:text-amber-300";
   return <span className={`inline-flex w-fit items-center whitespace-nowrap rounded-md px-2 py-1 text-xs font-medium ${color}`}>{stageNames[stage]}</span>;
-}
-
-function CopyValue({ value }: { value: string }) {
-  const [result, setResult] = useState("");
-  return <button className="rail-control h-7 w-auto min-w-7 text-xs focus-visible:ring-2 focus-visible:ring-accent" type="button" aria-label={`Copy ${value}`} title={result || "Copy"}
-    onClick={async () => {
-      try { await navigator.clipboard.writeText(value); setResult("Copied"); }
-      catch { setResult("Select to copy"); }
-      setTimeout(() => setResult(""), 2000);
-    }}>
-    <span role="status" className={result === "Copied" ? "sr-only" : ""}>{result}</span>
-    {result === "Copied" ? <CheckIcon className="h-4 w-4 text-accent" /> : !result && <CopyIcon className="h-4 w-4" />}
-  </button>;
 }
 
 type SetCategory = (url: string, category: string, storeType: StoreType | null) => Promise<boolean>;
@@ -112,6 +99,7 @@ function Profile({ person, busy, setCategory, category }: { person: Person; busy
         <span className="break-all">{email}</span><CopyValue value={email} />
       </div>) : <p className="text-sm">Not provided</p>}
     </div>
+    {person.siteContext && <WebsiteContext context={person.siteContext} />}
     <div>
       <h4 className={`flex items-center gap-2 text-xs font-medium ${muted}`}><GlobeIcon className="h-4 w-4" />Website, category &amp; traffic</h4>
       {sites.map(s => <OutreachSite key={s.url} site={s}>

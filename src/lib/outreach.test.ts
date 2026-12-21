@@ -48,6 +48,29 @@ test("imports one audience per workspace without accepting consent or attempts f
   assert.deepEqual(state, store.read());
 });
 
+test("website context stays with the person and does not change message previews or opt-ins", t => {
+  const { store } = setup(t);
+  const person = entry.people[0];
+  const sites = [...person.sites, { url: "https://shop.example.org", month: "", visits: null }];
+  const summary = "The studio runs the shop.";
+  const info = (url: string) => ({ summary, opener: "How is the shop doing?", sources: [{ label: "Team", url }] });
+  const data = (url: string) => ({ ...audience, entries: [
+    { ...entry, people: [{ ...person, sites, siteContext: info(url) }] }, other,
+  ] });
+  for (const url of ["javascript:alert(1)", "https://user@example.org", "file:///etc"]) {
+    assert.equal(change.safeParse(data(url)).success, false);
+  }
+  const source = "https://example.org/team";
+  store.apply(change.parse(data(source)));
+  const state = store.read()!;
+  const [first, second] = state.recipients;
+  assert.deepEqual(first.people[0].siteContext, info(source));
+  assert.equal(second.people[0].siteContext, undefined);
+  assert.equal(first.stage, "review");
+  assert.equal(state.draft, "");
+  assert.equal(preview("Hello {{firstName}}", first).text, "Hello Alex");
+});
+
 test("rejects duplicates, invalid URLs and unusable imports", t => {
   const { store } = setup(t);
   assert.throws(() => store.apply(change.parse({ ...audience, entries: [entry, entry] })), /duplicate/);

@@ -5,6 +5,11 @@ export type Site = {
   owner?: { url: string; source: string };
   reviewNote?: string;
 };
+export type SiteContext = {
+  summary: string;
+  opener?: string;
+  sources?: { label: string; url: string }[];
+};
 export type Person = {
   key: string;
   name: string;
@@ -12,6 +17,7 @@ export type Person = {
   emails: string[];
   events?: string[];
   sites: Site[];
+  siteContext?: SiteContext;
 };
 export type Entry = { phone: string; people: Person[]; note: string; hold: string };
 export type FollowUp = { days: number; text: string };

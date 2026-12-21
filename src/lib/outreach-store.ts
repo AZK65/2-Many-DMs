@@ -30,6 +30,10 @@ const entry = z.object({
   people: z.array(z.object({
     key: text.min(1), name: text.min(1), company: text, emails: z.array(text).max(20), sites: z.array(site).max(20),
     events: z.array(z.string().trim().min(1).max(160).regex(/^[^\r\n\t]+$/)).max(100).transform(events => [...new Set(events)]).optional(),
+    siteContext: z.object({
+      summary: text.min(1), opener: text.min(1).optional(),
+      sources: z.array(z.object({ label: text.min(1).max(80), url })).max(6).optional(),
+    }).optional(),
   })).min(1).max(20),
 });
 const revision = z.number().int().nonnegative();

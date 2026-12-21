@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import type { Entry } from "@/lib/outreach";
-import { OutreachSite } from "./OutreachSite";
+import { OutreachSite, WebsiteContext } from "./OutreachSite";
 
 type Match = { name: string; index: number; people: Entry["people"] };
 
@@ -28,6 +28,7 @@ export function OutreachContact({ conversationId }: { conversationId: string }) 
           {person.events.length === 1 ? "Event" : "Events"} · {person.events.join(" · ")}
         </p>}
         {person.emails.map(email => <p key={email} className="break-all">{email}</p>)}
+        {person.siteContext && <WebsiteContext context={person.siteContext} />}
         {person.sites.map(s => <OutreachSite key={s.url} site={s} />)}
       </div>)}
   </section>;
