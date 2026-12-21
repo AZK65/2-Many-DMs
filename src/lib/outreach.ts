@@ -1,6 +1,10 @@
 export const storeTypes = ["Shopify", "WooCommerce", "Brand owner"] as const;
 export type StoreType = typeof storeTypes[number];
-export type Site = { url: string; visits: number | null; month: string; category?: string; storeType?: StoreType };
+export type Site = {
+  url: string; visits: number | null; month: string; category?: string; storeType?: StoreType;
+  owner?: { url: string; source: string };
+  reviewNote?: string;
+};
 export type Person = {
   key: string;
   name: string;
@@ -36,6 +40,10 @@ export function siteLabel(site: Site) {
   return site.category === "Ecom" && site.storeType ? `Ecom · ${site.storeType}` : siteCategory(site);
 }
 
+export function siteDescription(site: Site) {
+  return site.owner && site.category === "Ecom" && !site.storeType ? "Ecom · Platform unconfirmed" : siteLabel(site);
+}
+
 export function matchesCategory(site: Site, category: string) {
   return !category || siteCategory(site) === category || siteLabel(site) === category;
 }
@@ -66,7 +74,14 @@ export function categoryCounts(recipients: Recipient[]) {
 }
 
 export function topSite(person: Person, category = "") {
-  const sites = category ? person.sites.filter(site => matchesCategory(site, category)) : person.sites;
+  const matches = person.sites.filter(site => matchesCategory(site, category));
+  // Represent an owner with its own storefronts, even if only the company has a visit estimate.
+  const sites = matches.flatMap(site => {
+    if (site.storeType !== "Brand owner") return [site];
+    const stores = person.sites.filter(s => s.owner?.url === site.url && s.category === "Ecom" && s.storeType !== "Brand owner");
+    if (!stores.length) return [site];
+    return category === "Ecom · Brand owner" ? stores : [];
+  });
   return sites.reduce<Site | undefined>((best, site) =>
     !best || (site.visits ?? -1) > (best.visits ?? -1) ? site : best, undefined);
 }

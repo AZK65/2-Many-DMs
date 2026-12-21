@@ -20,6 +20,7 @@ const url = z.string().max(2048).url().refine(value => {
 const site = z.object({
   url, category: websiteCategory.optional(), storeType: storeType.optional(),
   visits: z.number().int().nonnegative().nullable(), month: text,
+  owner: z.object({ url, source: url }).optional(), reviewNote: text.optional(),
 }).refine(s => (s.visits === null || !!s.month) && (!s.storeType || s.category === "Ecom"));
 const classification = z.object({
   url, category: websiteCategory, storeType: storeType.nullish(),

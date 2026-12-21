@@ -96,6 +96,27 @@ test("Ecom groups storefronts and owners but platform filters require a matching
   assert.throws(() => pastedEntries("Jo\t+12025550109\t\tshop.example.org\t\t\t\tAgency\tShopify"), /Ecom/);
 });
 
+test("owner profiles show the top linked store without borrowing parent traffic", t => {
+  const { store } = setup(t);
+  const parent = { ...entry.people[0].sites[0], category: "Ecom", storeType: "Brand owner" };
+  const owner = { url: parent.url, source: "https://example.org/brands" };
+  const shop = { url: "https://shop.example.org", category: "Ecom", storeType: "Shopify", owner, visits: null, month: "" };
+  const second = { ...shop, url: "https://second.example.org", visits: 800, month: "May" };
+  const data = (sites: object[]) => ({ ...audience, entries: [{ ...entry, people: [{ ...entry.people[0], sites }] }] });
+  assert.equal(change.safeParse(data([parent, { ...shop, owner: { ...owner, source: "javascript:alert(1)" } }])).success, false);
+  const state = store.apply(change.parse(data([parent, shop, second])));
+  const recipient = state.recipients[0];
+  const person = recipient.people[0];
+  assert.deepEqual(categoryCounts(state.recipients), [["Ecom", 1], ["Ecom · Shopify", 1], ["Ecom · Brand owner", 1]]);
+  for (const category of ["", "Ecom", "Ecom · Brand owner", "Ecom · Shopify"]) {
+    assert.deepEqual(topSite(person, category), second);
+    assert.equal(preview("{{website}}", recipient, category).text, "second.example.org");
+    assert.deepEqual(topSite({ ...person, sites: person.sites.slice(0, 2) }, category), shop);
+  }
+  assert.equal(topSite(person, "Ecom · WooCommerce"), undefined);
+  assert.equal(topSite({ ...person, sites: [person.sites[1]] }, "Ecom · Brand owner"), undefined);
+});
+
 test("merchant edits preserve the platform until explicitly cleared or recategorized", t => {
   const { store } = setup(t);
   store.apply(change.parse(audience));

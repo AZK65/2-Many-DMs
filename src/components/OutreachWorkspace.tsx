@@ -3,10 +3,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { motion } from "motion/react";
 import {
-  canReview, categoryCounts, domain, merchantSearch, pastedEntries, siteCategory, siteLabel, stageNames, storeTypes, topSite,
+  canReview, categoryCounts, domain, merchantSearch, pastedEntries, siteCategory, siteDescription, siteLabel, stageNames, storeTypes, topSite,
   type Person, type Recipient, type Site, type Snapshot, type Stage, type StoreType,
 } from "@/lib/outreach";
-import { ArrowLeftIcon, CheckIcon, CopyIcon, ExternalLinkIcon, FunnelIcon, GlobeIcon, MailIcon, PencilIcon, SearchIcon, SortIcon } from "./icons";
+import { ArrowLeftIcon, CheckIcon, CopyIcon, FunnelIcon, GlobeIcon, MailIcon, PencilIcon, SearchIcon, SortIcon } from "./icons";
+import { OutreachSite } from "./OutreachSite";
 import { WorkspaceHeader } from "./WorkspaceHeader";
 import { PlatformLogo } from "./PlatformLogo";
 import { MenuDetails } from "./MenuDetails";
@@ -58,7 +59,7 @@ function CategoryEditor({ site, busy, save }: { site: Site; busy: boolean; save:
   const [value, setValue] = useState("");
   const [store, setStore] = useState<StoreType | "">("");
   const trigger = useRef<HTMLButtonElement>(null);
-  const label = siteLabel(site);
+  const label = siteDescription(site);
   const merchant = value.trim().toLowerCase() === "ecom";
   const changed = value.trim() !== siteCategory(site) || store !== (site.storeType || "");
   function close() {
@@ -93,7 +94,7 @@ function CategoryEditor({ site, busy, save }: { site: Site; busy: boolean; save:
 }
 
 function Profile({ person, busy, setCategory, category }: { person: Person; busy: boolean; setCategory: SetCategory; category: string }) {
-  const match = category && topSite(person, category);
+  const match = topSite(person, category);
   const sites = match ? [match, ...person.sites.filter(site => site !== match)] : person.sites;
   return <section className={`space-y-4 border-b py-5 ${line}`}>
     <div>
@@ -108,14 +109,9 @@ function Profile({ person, busy, setCategory, category }: { person: Person; busy
     </div>
     <div>
       <h4 className={`flex items-center gap-2 text-xs font-medium ${muted}`}><GlobeIcon className="h-4 w-4" />Website, category &amp; traffic</h4>
-      {sites.map(s => <div key={s.url} className="mt-2 space-y-1">
-        <a className="inline-flex max-w-full items-center gap-1 break-all text-sm font-medium hover:underline" href={s.url} target="_blank" rel="noopener noreferrer" title={s.url}>
-          {domain(s.url)}<ExternalLinkIcon className="h-3.5 w-3.5 shrink-0" />
-        </a>
+      {sites.map(s => <OutreachSite key={s.url} site={s}>
         <CategoryEditor site={s} busy={busy} save={setCategory} />
-        {s.visits === null ? <p className={`text-xs ${muted}`}>Traffic unavailable</p> :
-          <p className="text-sm"><strong>{s.visits.toLocaleString("en")}</strong> estimated visits<br /><span className={`text-xs ${muted}`}>{s.month}</span></p>}
-      </div>)}
+      </OutreachSite>)}
       {!person.sites.length && <p className="mt-2 text-sm">No usable website</p>}
     </div>
   </section>;
@@ -338,7 +334,7 @@ export function OutreachWorkspace() {
                   <span className={`mt-0.5 block truncate text-xs ${muted}`}>{item.phone}</span></span>
                 <span className="hidden min-w-0 sm:block">{site ? <>
                   <span className="block truncate">{domain(site.url)}</span>
-                  <span className={`mt-0.5 block break-words text-xs ${muted}`}>{siteLabel(site)}</span>
+                  <span className={`mt-0.5 block break-words text-xs ${muted}`}>{siteDescription(site)}</span>
                 </> : "—"}</span>
                 <span className="hidden text-right sm:block">{!site || site.visits === null ? "—" : count.format(site.visits)}</span>
                 <span className="justify-self-end"><Badge stage={item.stage} /></span>
