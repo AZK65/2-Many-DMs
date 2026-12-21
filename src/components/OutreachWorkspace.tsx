@@ -1,0 +1,280 @@
+"use client";
+
+import { useEffect, useMemo, useRef, useState } from "react";
+import { motion } from "motion/react";
+import {
+  canReview, domain, pastedEntries, stageNames, topSite,
+  type Person, type Recipient, type Snapshot, type Stage,
+} from "@/lib/outreach";
+import { ArrowLeftIcon, CheckIcon, CopyIcon, ExternalLinkIcon, FunnelIcon, GlobeIcon, MailIcon, PencilIcon, SearchIcon, SortIcon } from "./icons";
+import { WorkspaceHeader } from "./WorkspaceHeader";
+import { PlatformLogo } from "./PlatformLogo";
+import { MenuDetails } from "./MenuDetails";
+import { OutreachComposer } from "./OutreachComposer";
+
+const field = "min-w-0 rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm outline-none focus:border-accent focus:ring-2 focus:ring-accent/25 dark:border-neutral-700 dark:bg-neutral-900";
+const button = "inline-flex items-center justify-center gap-2 rounded-lg border border-slate-200 px-3 py-2 text-sm font-medium transition hover:bg-slate-100 active:scale-[.98] disabled:cursor-not-allowed disabled:opacity-50 dark:border-neutral-700 dark:hover:bg-neutral-800";
+const primary = "inline-flex items-center justify-center gap-2 rounded-lg bg-accent px-3 py-2 text-sm font-semibold text-accent-fg transition hover:brightness-95 active:scale-[.98] disabled:cursor-not-allowed disabled:opacity-50";
+const muted = "text-slate-500 dark:text-neutral-400";
+const line = "border-slate-200 dark:border-neutral-800";
+const count = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
+const grid = "grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 px-4 sm:px-6 sm:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)_5rem_7rem]";
+const label = (item: Recipient) => item.people.map(p => p.name).join(" / ");
+const visits = (item: Recipient) => item.people.length === 1 ? topSite(item.people[0])?.visits ?? -1 : -1;
+
+async function request(body?: unknown) {
+  const response = await fetch("/api/outreach", body ? {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+  } : { cache: "no-store" });
+  const data = await response.json().catch(() => null);
+  if (!response.ok || !data) throw new Error(data?.error || "Could not load outreach. Try again.");
+  return data;
+}
+
+function Badge({ stage }: { stage: Stage }) {
+  const color = stage === "ready" || stage === "sent" ? "bg-accent/10 text-emerald-800 dark:text-accent"
+    : stage === "review" ? "bg-slate-100 text-slate-600 dark:bg-neutral-800 dark:text-neutral-300"
+    : "bg-amber-50 text-amber-900 dark:bg-amber-400/10 dark:text-amber-300";
+  return <span className={`inline-flex w-fit items-center whitespace-nowrap rounded-md px-2 py-1 text-xs font-medium ${color}`}>{stageNames[stage]}</span>;
+}
+
+function CopyValue({ value }: { value: string }) {
+  const [result, setResult] = useState("");
+  return <button className="rail-control h-7 w-auto min-w-7 text-xs focus-visible:ring-2 focus-visible:ring-accent" type="button" aria-label={`Copy ${value}`} title={result || "Copy"}
+    onClick={async () => {
+      try { await navigator.clipboard.writeText(value); setResult("Copied"); }
+      catch { setResult("Select to copy"); }
+      setTimeout(() => setResult(""), 2000);
+    }}>
+    <span role="status" className={result === "Copied" ? "sr-only" : ""}>{result}</span>
+    {result === "Copied" ? <CheckIcon className="h-4 w-4 text-accent" /> : !result && <CopyIcon className="h-4 w-4" />}
+  </button>;
+}
+
+function Profile({ person }: { person: Person }) {
+  return <section className={`space-y-4 border-b py-5 ${line}`}>
+    <div>
+      <h3 className="break-words text-xl font-semibold tracking-tight">{person.name}</h3>
+      {person.company && <p className={`mt-1 break-words text-sm ${muted}`}>{person.company}</p>}
+    </div>
+    <div>
+      <h4 className={`mb-1 flex items-center gap-2 text-xs font-medium ${muted}`}><MailIcon className="h-4 w-4" />Email</h4>
+      {person.emails.length ? person.emails.map(email => <div key={email} className="flex items-center justify-between gap-2 text-sm">
+        <span className="break-all">{email}</span><CopyValue value={email} />
+      </div>) : <p className="text-sm">Not provided</p>}
+    </div>
+    <div>
+      <h4 className={`flex items-center gap-2 text-xs font-medium ${muted}`}><GlobeIcon className="h-4 w-4" />Website &amp; monthly traffic</h4>
+      {person.sites.map(s => <div key={s.url} className="mt-2 space-y-1">
+        <a className="inline-flex max-w-full items-center gap-1 break-all text-sm font-medium hover:underline" href={s.url} target="_blank" rel="noopener noreferrer" title={s.url}>
+          {domain(s.url)}<ExternalLinkIcon className="h-3.5 w-3.5 shrink-0" />
+        </a>
+        {s.visits === null ? <p className={`text-xs ${muted}`}>Traffic unavailable</p> :
+          <p className="text-sm"><strong>{s.visits.toLocaleString("en")}</strong> estimated visits<br /><span className={`text-xs ${muted}`}>{s.month}</span></p>}
+      </div>)}
+      {!person.sites.length && <p className="mt-2 text-sm">No usable website</p>}
+    </div>
+  </section>;
+}
+
+function Details({ item, busy, update }: {
+  item: Recipient; busy: boolean; update: (stage: "ready" | "excluded" | "review", source?: string) => void;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [source, setSource] = useState("");
+  return <div className="px-5 pb-10">
+    <div className={`flex items-center gap-2 border-b py-4 ${line}`}>
+      <PlatformLogo platform="whatsapp" className="h-5 w-5" />
+      <span className="text-sm font-medium">{item.phone}</span><CopyValue value={item.phone} />
+      <div className="ml-auto"><Badge stage={item.stage} /></div>
+    </div>
+    {item.hold && <p className="mt-4 rounded-lg bg-amber-50 p-3 text-sm text-amber-900 dark:bg-amber-400/10 dark:text-amber-300">{item.hold}</p>}
+    {item.people.map(p => <Profile key={p.key} person={p} />)}
+    {item.note && <p className={`mt-3 text-xs leading-5 ${muted}`}>{item.note}</p>}
+    {item.attempt && <div className="mt-5 space-y-2 text-sm">
+      <h3 className="font-semibold">Message · {new Date(item.attempt.at).toLocaleDateString()}</h3>
+      <p className="whitespace-pre-wrap break-words">{item.attempt.text}</p>
+      {item.stage !== "sent" && <p className={muted}>Check delivery manually before contacting this number again.</p>}
+      {item.attempt.conversationId && <a className="inline-block underline" href={`/?conversation=${encodeURIComponent(item.attempt.conversationId)}`}>Open conversation</a>}
+    </div>}
+    {canReview(item) && <div className="mt-5 space-y-3 text-sm">
+      <h3 className="font-semibold">WhatsApp marketing</h3>
+      {item.stage === "excluded" ? <p className={muted}>This number is excluded from the campaign.</p> :
+        item.permission ? <p className={`break-words ${muted}`}>Opt-in recorded {new Date(item.permission.recordedAt).toLocaleDateString()} · {item.permission.source}</p> :
+          <p className={muted}>Confirm this contact agreed to receive marketing on WhatsApp before adding them to the campaign.</p>}
+      {editing && item.stage === "review" ? <form className="space-y-3" onSubmit={e => { e.preventDefault(); if (source.trim()) update("ready", source.trim()); }}>
+        <label className="block">Where and when did they opt in?
+          <input autoFocus required maxLength={500} className={`mt-2 w-full ${field}`} value={source} onChange={e => setSource(e.target.value)} />
+        </label>
+        <div className="flex gap-2"><button disabled={busy || !source.trim()} className={primary}>Confirm opt-in</button>
+          <button type="button" className={button} onClick={() => setEditing(false)}>Cancel</button></div>
+      </form> : <div className="flex flex-wrap gap-2">
+        {item.stage === "review" ? <button disabled={busy} className={button} onClick={() => setEditing(true)}>Record opt-in</button> :
+          <button disabled={busy} className={button} onClick={() => update("review")}>{item.stage === "excluded" ? "Return to review" : "Remove opt-in"}</button>}
+        {item.stage !== "excluded" && <button disabled={busy} className={button} onClick={() => update("excluded")}>Exclude</button>}
+      </div>}
+    </div>}
+  </div>;
+}
+
+function Import({ save, busy }: { save: (command: unknown) => void; busy: boolean }) {
+  const [name, setName] = useState("");
+  const [input, setInput] = useState("");
+  const [error, setError] = useState("");
+  return <form className="mx-auto max-w-2xl space-y-5 p-6" onSubmit={e => {
+    e.preventDefault();
+    try { setError(""); save({ action: "import", name, entries: pastedEntries(input) }); }
+    catch (err) { setError((err as Error).message); }
+  }}>
+    <h1 className="text-2xl font-semibold">WhatsApp outreach</h1>
+    <p className={`text-sm ${muted}`}>Create a separate audience for this workspace. Importing contacts does not open chats or send messages.</p>
+    <label className="block text-sm">Campaign name<input required maxLength={70} className={`${field} mt-2 w-full`} value={name} onChange={e => setName(e.target.value)} /></label>
+    <label className="block text-sm">Paste rows from a spreadsheet without headers
+      <span className={`my-2 block text-xs leading-5 ${muted}`}>Start with name and international phone number (+country code). Optional columns in order are email, website, monthly visits, month and company. Use one row per number.</span>
+      <textarea required rows={7} className={`${field} w-full`} value={input} onChange={e => setInput(e.target.value)} />
+    </label>
+    {error && <p role="alert" className="text-sm text-red-600 dark:text-red-400">{error}</p>}
+    <button className={primary} disabled={busy || !name.trim() || !input.trim()}>{busy ? "Importing…" : "Create audience"}</button>
+  </form>;
+}
+
+export function OutreachWorkspace() {
+  const [snapshot, setSnapshot] = useState<Snapshot>();
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [search, setSearch] = useState("");
+  const [filter, setFilter] = useState<Stage | "all">("all");
+  const [traffic, setTraffic] = useState(false);
+  const [sort, setSort] = useState<"name" | "traffic">("name");
+  const [phone, setPhone] = useState("");
+  const [compose, setCompose] = useState(false);
+  const [mobileProfile, setMobileProfile] = useState(false);
+  const back = useRef<HTMLButtonElement>(null);
+  const selected = useRef<HTMLButtonElement>(null);
+
+  async function save(command?: unknown) {
+    setError(""); setBusy(true);
+    try { setSnapshot(await request(command)); }
+    catch (err) { setError((err as Error).message); }
+    finally { setBusy(false); }
+  }
+  useEffect(() => { void save(); }, []);
+  const campaign = snapshot?.campaign;
+  const filtered = useMemo(() => {
+    const query = search.trim().toLowerCase();
+    const digits = /^[+\d .()-]+$/.test(query) ? query.replace(/\D/g, "") : "";
+    return (campaign?.recipients || []).filter(r =>
+      (filter === "all" || filter === r.stage) && (!traffic || visits(r) >= 0) &&
+      (!query || (digits && r.phone.includes(digits)) || r.people.some(p =>
+        [p.name, p.company, ...p.emails, ...p.sites.map(s => s.url)].join(" ").toLowerCase().includes(query)))
+    ).sort((a, b) => (sort === "traffic" ? visits(b) - visits(a) : 0) || label(a).localeCompare(label(b)));
+  }, [campaign, search, filter, traffic, sort]);
+  const current = filtered.find(item => item.phone === phone) || filtered[0];
+  const hasFilters = Number(traffic) + Number(filter !== "all") + Number(sort !== "name");
+  const clear = () => { setFilter("all"); setTraffic(false); setSearch(""); };
+  function closeProfile() {
+    setMobileProfile(false);
+    requestAnimationFrame(() => selected.current?.focus());
+  }
+  const countStage = (stage: Stage) => campaign?.recipients.filter(r => r.stage === stage).length ?? 0;
+  const [limit, setLimit] = useState(60);
+  const list = useRef<HTMLDivElement>(null);
+  useEffect(() => { setLimit(60); list.current?.scrollTo(0, 0); setPhone(""); }, [search, filter, traffic, sort]);
+  useEffect(() => {
+    const id = new URLSearchParams(window.location.search).get("contact");
+    const target = id && campaign?.recipients[Number(id)];
+    if (target) {
+      setLimit(campaign!.recipients.length);
+      setPhone(target.phone); setMobileProfile(true);
+      requestAnimationFrame(() => selected.current?.scrollIntoView({ block: "center" }));
+    }
+  }, [!!campaign]);
+  const detailOpen = mobileProfile && !!current;
+
+  return <div className="workspace-page workspace-shell">
+    <WorkspaceHeader />
+    {error && <div role="alert" className="flex items-center gap-3 bg-red-50 px-5 py-3 text-sm text-red-800 dark:bg-red-950 dark:text-red-200">
+      {error}<button className="underline" disabled={busy} onClick={() => void save()}>Refresh</button>
+    </div>}
+    <main className="workspace-body">
+      {!snapshot ? <p className={`m-auto text-sm ${muted}`} role="status">{error ? "Audience unavailable" : "Loading audience…"}</p> :
+      !campaign ? <div className="w-full overflow-y-auto"><Import save={save} busy={busy} /></div> : <>
+        <div className={`min-h-0 min-w-0 flex-1 flex-col ${detailOpen ? "hidden lg:flex" : "flex"}`}>
+          <header className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1 px-4 pb-4 pt-5 sm:px-6 sm:pt-6">
+            <h1 className="flex items-center gap-2 min-w-0 text-lg font-semibold tracking-tight sm:text-2xl">
+              <PlatformLogo platform="whatsapp" className="h-6 w-6" /><span className="truncate">{campaign.name}</span>
+            </h1>
+            <p className={`col-span-2 row-start-2 text-xs sm:col-span-1 sm:text-sm ${muted}`}>{campaign.recipients.length} numbers · {countStage("ready")} ready · {countStage("sent")} sent</p>
+            <button className={`${primary} col-start-2 row-start-1 sm:row-span-2`} onClick={() => setCompose(true)} disabled={busy}>
+              <PencilIcon className="hidden h-4 w-4 sm:block" />
+              {campaign.draft ? "Edit draft" : <><span className="sm:hidden">Compose</span><span className="hidden sm:inline">Write message</span></>}
+            </button>
+          </header>
+          <div className="flex items-center gap-2 px-4 pb-4 sm:px-6">
+            <label className="relative flex min-w-0 flex-1 items-center">
+              <SearchIcon className={`absolute left-3 h-4 w-4 ${muted}`} />
+              <input type="search" aria-label="Search audience" className={`${field} w-full pl-9`} placeholder="Search contacts" title="Search by name, company, number, email or website" value={search} onChange={e => setSearch(e.target.value)} />
+            </label>
+            <MenuDetails className="relative shrink-0">
+              <summary className={`${button} ${hasFilters ? "bg-accent/10" : ""}`} aria-label={`Filters${hasFilters ? " · " + hasFilters + " active" : ""}`}>
+                <FunnelIcon className="h-4 w-4" />Filters{hasFilters ? ` (${hasFilters})` : ""}
+              </summary>
+              <div className="workspace-menu w-64 space-y-3 p-3 text-sm">
+                <label className="block">Campaign status
+                  <select className={`mt-2 w-full ${field}`} value={filter} onChange={e => setFilter(e.target.value as typeof filter)}>
+                    <option value="all">All ({campaign.recipients.length})</option>
+                    {(Object.keys(stageNames) as Stage[]).map(s => <option key={s} value={s}>{stageNames[s]} ({countStage(s)})</option>)}
+                  </select>
+                </label>
+                <label className="flex items-center gap-2"><input type="checkbox" checked={traffic} onChange={e => setTraffic(e.target.checked)} />Has traffic estimate</label>
+                <button className="workspace-menu-item w-full text-left" onClick={() => setSort(sort === "traffic" ? "name" : "traffic")} data-close-menu>
+                  {sort === "traffic" ? "Sort by name" : "Sort by highest traffic"}
+                </button>
+                <button className="workspace-menu-item w-full text-left" onClick={() => { clear(); setSort("name"); }} data-close-menu>Reset view</button>
+              </div>
+            </MenuDetails>
+          </div>
+          <div className={`${grid} border-y bg-slate-50 py-2 text-xs font-medium dark:bg-neutral-950 ${line} ${muted}`}>
+            <button className="flex items-center gap-1 hover:text-slate-900 dark:hover:text-white active:opacity-70" aria-label="Sort by contact name" onClick={() => setSort("name")}>
+              Contacts ({filtered.length}) {sort === "name" && <SortIcon className="h-3 w-3" direction="asc" />}
+            </button>
+            <span className="hidden sm:block">Website</span>
+            <button className="hidden items-center justify-end gap-1 hover:text-slate-900 active:opacity-70 sm:flex dark:hover:text-white" aria-label="Sort by monthly visits"
+              onClick={() => setSort(sort === "traffic" ? "name" : "traffic")}>Visits/mo <SortIcon direction={sort === "traffic" ? "desc" : "both"} className="h-3 w-3" /></button>
+            <span className="text-right">Status</span>
+          </div>
+          <div className="min-h-0 flex-1 overflow-y-auto" ref={list} aria-label="Outreach contacts">
+            {filtered.slice(0, limit).map(item => {
+              const active = item.phone === current?.phone;
+              const site = item.people.length === 1 && topSite(item.people[0]);
+              return <button key={item.phone} ref={active ? selected : undefined} aria-pressed={active} onClick={() => {
+                setPhone(item.phone); setMobileProfile(true);
+                if (window.innerWidth < 1024) requestAnimationFrame(() => back.current?.focus());
+              }} className={`${grid} w-full border-b py-3 text-left text-sm transition active:bg-accent/15 focus-visible:-outline-offset-2 ${line} ${active ? "lg:bg-accent/10 lg:shadow-[inset_3px_0_0_rgb(var(--accent-rgb))]" : ""} hover:bg-slate-100 dark:hover:bg-neutral-800`}>
+                <span className="min-w-0"><span className="block truncate font-medium">{label(item)}</span>
+                  <span className={`mt-0.5 block truncate text-xs ${muted}`}>{item.phone}</span></span>
+                <span className="hidden truncate sm:block">{site ? domain(site.url) : "—"}</span>
+                <span className="hidden text-right sm:block">{visits(item) < 0 ? "—" : count.format(visits(item))}</span>
+                <span className="justify-self-end"><Badge stage={item.stage} /></span>
+              </button>;
+            })}
+            {limit < filtered.length && <button className="workspace-menu-item my-2 w-full" onClick={() => setLimit(n => n + 60)}>Show more contacts</button>}
+            {!current && <div className="p-8 text-center text-sm"><p>No contacts match this view.</p><button className={`mt-4 ${button}`} onClick={clear}>Clear filters</button></div>}
+          </div>
+        </div>
+        {current && <aside className={`min-h-0 w-full shrink-0 overflow-y-auto lg:block lg:w-80 lg:border-l xl:w-96 ${line} ${detailOpen ? "block" : "hidden"}`}
+          aria-label="Contact information" onKeyDown={e => { if (e.key === "Escape" && window.innerWidth < 1024) closeProfile(); }}>
+          <div className={`flex items-center gap-3 border-b px-5 py-5 ${line}`}>
+            <button ref={back} aria-label="Back to contacts" className="rail-control lg:hidden" onClick={closeProfile}><ArrowLeftIcon className="h-5 w-5" /></button>
+            <h2 className="font-semibold">Contact information</h2>
+          </div>
+          <motion.div key={current.phone} initial={{ opacity: 0.6 }} animate={{ opacity: 1 }} transition={{ duration: 0.15 }}>
+            <Details key={current.stage} item={current} busy={busy} update={(stage, source = "") => void save({ action: "status", revision: campaign.revision, phone: current.phone, stage, source })} />
+          </motion.div>
+        </aside>}
+        {compose && <OutreachComposer campaign={campaign} senders={snapshot.senders} scope={filtered} current={current}
+          onClose={() => setCompose(false)} request={request} onUpdate={setSnapshot} />}
+      </>}
+    </main>
+  </div>;
+}

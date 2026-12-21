@@ -1,0 +1,116 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { change, outreachStore, waitForReceipt } from "./outreach-store";
+import { domain, pastedEntries, preview, readyFor, topSite } from "./outreach";
+
+const entry = pastedEntries("Alex Sample\t+1 (202) 555-0100\talex@example.org\texample.org\t12,345\tMarch 2026\tSample")[0];
+const other = { ...entry, phone: "+12025550101" };
+const audience = { action: "import", name: "Spring", entries: [entry, other] };
+test("waits for a final message receipt and stops on failed or uncertain delivery", async () => {
+  const receipts = [
+    { deliveryStatus: "pending", externalKey: null },
+    { deliveryStatus: "sent", externalKey: "whatsapp:pending:abc" },
+    { deliveryStatus: "sent", externalKey: "whatsapp:final" },
+  ];
+  assert.equal(await waitForReceipt(async () => receipts.shift() ?? null, 1000, 1), "sent");
+  assert.equal(receipts.length, 0);
+  assert.equal(await waitForReceipt(async () => ({ deliveryStatus: "pending", externalKey: null }), 0), "unconfirmed");
+  assert.equal(await waitForReceipt(async () => ({ deliveryStatus: "failed", externalKey: null })), "failed");
+  assert.equal(await waitForReceipt(async () => null), "unconfirmed");
+});
+
+function setup(t: test.TestContext) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "outreach-"));
+  t.after(() => fs.rmSync(root, { force: true, recursive: true }));
+  return { root, store: outreachStore("owner", root) };
+}
+
+test("imports one audience per workspace without accepting consent or attempts from input", t => {
+  const { store, root } = setup(t);
+  const state = store.apply(change.parse({ ...audience, entries: [
+    { ...entry, stage: "ready", permission: { source: "not accepted" }, attempt: {} },
+    { ...other, hold: "Check details" },
+    { ...entry, phone: "+12025550102", people: [...entry.people, ...other.people] },
+  ] }));
+  assert.deepEqual(state.recipients.map(r => r.stage), ["review", "excluded", "excluded"]);
+  assert.ok(state.recipients.every(r => !r.attempt && !r.permission));
+  assert.equal(outreachStore("someone-else", root).read(), null);
+  assert.equal(fs.statSync(path.join(root, ".local/outreach/owner/campaign.json")).mode & 0o777, 0o600);
+  assert.throws(() => store.apply(change.parse(audience)), /already/);
+  for (const r of state.recipients.slice(1)) assert.throws(() => store.apply({
+    action: "status", phone: r.phone, stage: "ready", revision: 1, source: "form",
+  }), /hold/);
+  assert.deepEqual(state, store.read());
+});
+
+test("rejects duplicates, invalid URLs and unusable imports", t => {
+  const { store } = setup(t);
+  assert.throws(() => store.apply(change.parse({ ...audience, entries: [entry, entry] })), /duplicate/);
+  assert.throws(() => pastedEntries("No number"));
+  assert.throws(() => pastedEntries("A\t+12025550100\t\texample.org\t2345"));
+  for (const url of ["javascript:alert(1)", "https://nobody@example.org", "file:///etc"]) {
+    const person = { ...entry.people[0], sites: [{ url, month: "", visits: null }] };
+    assert.equal(change.safeParse({ ...audience, entries: [{ ...entry, people: [person] }] }).success, false);
+  }
+  assert.equal(store.read(), null);
+});
+
+test("personalization respects unknown data and uses the domain matching the highest visit estimate", () => {
+  const person = entry.people[0];
+  const site = topSite({ ...person, sites: [{ url: "https://a.example.org", visits: null, month: "" }, ...person.sites] })!;
+  assert.equal(site.visits, 12345);
+  assert.equal(domain(site.url), "example.org");
+  assert.equal(preview("Hello {{firstName}} at {{website}}", entry).text, "Hello Alex at example.org");
+  assert.deepEqual(preview("Hello {{unknown}}", entry).missing, ["{{unknown}}"]);
+  assert.ok(preview("{{company}}", pastedEntries("Alex\t+12025550100")[0]).missing.length);
+});
+
+test("requires recorded permission, checks the exact review and prevents duplicate or uncertain sends", t => {
+  const { store } = setup(t);
+  store.apply(change.parse(audience));
+  const draft = "Hello {{firstName}}";
+  const state = store.apply({ action: "draft", revision: 1, draft });
+  const send = { action: "send", phone: entry.phone, accountId: "connected", revision: 2, message: "Hello Alex", confirmed: true } as const;
+  assert.equal(readyFor(state.recipients[0], draft), false);
+  assert.equal(change.safeParse({ ...send, confirmed: false }).success, false);
+  assert.throws(() => store.apply(send), /opt-in/);
+  const consent = { action: "status", phone: entry.phone, stage: "ready", source: "Form, March", revision: 2 } as const;
+  assert.throws(() => store.apply({ ...consent, source: "" }), /opted in/);
+  const ready = store.apply(consent);
+  assert.equal(readyFor(ready.recipients[0], draft), true);
+  assert.equal(readyFor(ready.recipients[0], "{{unknown}}"), false);
+  assert.throws(() => store.apply({ ...consent, phone: other.phone, revision: 3 }), /Another number/);
+  assert.throws(() => store.apply(send), /Refresh/);
+  assert.throws(() => store.apply({ ...send, revision: 3, message: "Other" }), /personalized/);
+  const attempt = store.apply({ ...send, revision: 3 }).recipients[0].attempt!;
+  assert.throws(() => store.apply({ ...send, revision: 4 }), /attempted/);
+  assert.throws(() => store.finish(entry.phone, "invalid", "sent"), /delivery/);
+  store.finish(entry.phone, attempt.id, "unconfirmed", "chat");
+  assert.equal(store.read()?.recipients[0].stage, "unconfirmed");
+  assert.throws(() => store.apply({ ...consent, revision: 5 }), /attempted/);
+  assert.throws(() => store.apply({ ...consent, phone: other.phone, revision: 5 }), /Another number/);
+});
+
+test("exclusions revoke readiness even for a previously reviewed draft", t => {
+  const { store } = setup(t);
+  store.apply(change.parse(audience));
+  store.apply({ action: "status", revision: 1, stage: "ready", phone: entry.phone, source: "form" });
+  const result = store.apply({ action: "status", revision: 2, stage: "excluded", phone: entry.phone, source: "" });
+  assert.equal(readyFor(result.recipients[0], "Hi"), false);
+  assert.equal(result.recipients[0].permission, undefined);
+});
+
+test("permission lists skip unrecognized, excluded, ambiguous and duplicate recipients", t => {
+  const { store } = setup(t);
+  const third = pastedEntries("Sam\t+12025550102")[0];
+  const held = { ...third, phone: "+12025550103", hold: "Review" };
+  store.apply(change.parse({ ...audience, entries: [entry, other, third, held] }));
+  const result = store.apply({ action: "optIns", revision: 1, source: "form",
+    phones: [entry.phone, other.phone, third.phone, third.phone, held.phone, "+12025550104"] });
+  assert.deepEqual(result.recipients.map(r => r.stage), ["review", "review", "ready", "excluded"]);
+  assert.equal(result.recipients[2].permission?.source, "form");
+  assert.throws(() => store.apply({ action: "optIns", revision: 2, phones: [held.phone], source: "form" }), /eligible/);
+});

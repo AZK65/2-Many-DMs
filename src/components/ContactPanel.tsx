@@ -9,6 +9,7 @@ import type {
 } from "@/lib/types";
 import { PLATFORMS } from "@/lib/platforms";
 import { Avatar } from "./Avatar";
+import { OutreachContact } from "./OutreachContact";
 
 import { GroupMembers } from "./GroupMembers";
 import { AddGroupPeople } from "./AddGroupPeople";
@@ -245,6 +246,10 @@ export function ContactPanel({
             allTags={allTags}
           />
         </Section>
+      )}
+
+      {!readOnly && !conversation.isGroup && conversation.platform === "whatsapp" && (
+        <OutreachContact key={conversation.id} conversationId={conversation.id} />
       )}
 
       <Section
