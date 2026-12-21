@@ -9,8 +9,8 @@ const primary = "inline-flex items-center gap-2 rounded-lg bg-accent px-3 py-2 t
 const field = "mt-2 w-full rounded-lg border border-slate-200 bg-white p-2 text-sm outline-none focus:border-accent focus:ring-2 focus:ring-accent/25 dark:border-neutral-700 dark:bg-neutral-900";
 const muted = "text-sm text-slate-500 dark:text-neutral-400";
 
-export function OutreachComposer({ campaign, scope, current, senders, request, onUpdate, onClose }: {
-  campaign: Outreach; scope: Recipient[]; current?: Recipient; senders: Sender[];
+export function OutreachComposer({ campaign, scope, current, category, senders, request, onUpdate, onClose }: {
+  campaign: Outreach; scope: Recipient[]; current?: Recipient; category: string; senders: Sender[];
   request: (body: unknown) => Promise<Snapshot | { recipient: Recipient; revision: number }>;
   onUpdate: (snapshot: Snapshot) => void; onClose: () => void;
 }) {
@@ -35,10 +35,10 @@ export function OutreachComposer({ campaign, scope, current, senders, request, o
   const busy = saving || !!progress;
   const changed = draft !== campaign.draft;
   const ready = scope.filter(r => r.stage === "ready");
-  const queue = ready.filter(r => readyFor(r, draft));
+  const queue = ready.filter(r => readyFor(r, draft, category));
   const samples = scope.filter(r => r.people.length === 1);
   const example = samples.find(r => r.phone === sample) ?? samples[0];
-  const message = example && preview(draft, example);
+  const message = example && preview(draft, example, category);
 
   useEffect(() => {
     const d = dialog.current!;
@@ -98,7 +98,7 @@ export function OutreachComposer({ campaign, scope, current, senders, request, o
         if (stopped.current) break;
         setProgress(`Sending ${sent + 1} of ${queue.length}`);
         const result = await request({ action: "send", revision: state.revision, confirmed: true, accountId: account,
-          phone: recipient.phone, message: preview(state.draft, recipient).text });
+          phone: recipient.phone, category: category || undefined, message: preview(state.draft, recipient, category).text });
         if (!("recipient" in result)) throw new Error("Refresh and check delivery.");
         state = { ...state, revision: result.revision, recipients: state.recipients.map(r =>
           r.phone === recipient.phone ? result.recipient : r) };
@@ -116,7 +116,7 @@ export function OutreachComposer({ campaign, scope, current, senders, request, o
     className="m-auto max-h-[90dvh] w-[calc(100%-2rem)] max-w-2xl overflow-y-auto rounded-2xl bg-white p-0 text-slate-900 shadow-xl backdrop:bg-black/40 dark:bg-neutral-900 dark:text-white [&_button:active]:scale-[.98] [&_button:disabled]:cursor-not-allowed [&_button:disabled]:opacity-50">
     <div className="flex items-center justify-between gap-4 border-b border-slate-200 p-5 dark:border-neutral-800">
       <div className="min-w-0"><h2 className="text-lg font-semibold" id="outreach-draft">{matching ? "Match opt-ins" : review ? "Review recipients" : "WhatsApp message"}</h2>
-        <p className={`truncate ${muted}`}>{campaign.name} · {scope.length} in this view</p></div>
+        <p className={`break-words ${muted}`}>{campaign.name} · {category && `${category} · `}{scope.length} in this view</p></div>
       <button aria-label="Close message" className="rail-control" disabled={busy} onClick={close}><CloseIcon className="h-5 w-5" /></button>
     </div>
     <div className="space-y-4 p-5">
@@ -142,7 +142,7 @@ export function OutreachComposer({ campaign, scope, current, senders, request, o
         <div className="max-h-[40dvh] divide-y divide-slate-200 overflow-y-auto dark:divide-neutral-800">
           {queue.map(r => <div key={r.phone} className="space-y-1 py-3 text-sm">
             <strong>{r.people[0].name}</strong> <span className={muted}>{r.phone}</span>
-            <p className="whitespace-pre-wrap break-words">{preview(draft, r).text}</p>
+            <p className="whitespace-pre-wrap break-words">{preview(draft, r, category).text}</p>
           </div>)}
         </div>
         {progress ? <p role="status">{progress} · Keep this page open.</p> :

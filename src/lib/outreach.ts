@@ -1,4 +1,4 @@
-export type Site = { url: string; visits: number | null; month: string };
+export type Site = { url: string; visits: number | null; month: string; category?: string };
 export type Person = {
   key: string;
   name: string;
@@ -26,14 +26,34 @@ export function domain(url: string) {
   return new URL(url).hostname.replace(/^www\./, "");
 }
 
-export function topSite(person: Person) {
-  return person.sites.reduce<Site | undefined>((best, site) =>
+export function siteCategory(site: Site) {
+  return site.category || "Needs review";
+}
+
+export function websiteKey(url: string) {
+  const parsed = new URL(url);
+  // Keep storefronts and profiles on the same hosting service distinct.
+  return domain(url) + parsed.pathname.replace(/\/$/, "") + parsed.search + parsed.hash;
+}
+
+export function categoryCounts(recipients: Recipient[]) {
+  const counts = new Map<string, number>();
+  for (const r of recipients) {
+    const labels = new Set(r.people.flatMap(p => p.sites.map(siteCategory)));
+    for (const label of labels) counts.set(label, (counts.get(label) || 0) + 1);
+  }
+  return [...counts.entries()].sort(([a], [b]) => a.localeCompare(b));
+}
+
+export function topSite(person: Person, category = "") {
+  const sites = category ? person.sites.filter(site => siteCategory(site) === category) : person.sites;
+  return sites.reduce<Site | undefined>((best, site) =>
     !best || (site.visits ?? -1) > (best.visits ?? -1) ? site : best, undefined);
 }
 
-export function preview(draft: string, entry: Entry) {
+export function preview(draft: string, entry: Entry, category = "") {
   const person = entry.people[0];
-  const site = topSite(person);
+  const site = topSite(person, category);
   const fields: Record<string, string> = {
     firstName: person.name.split(/\s+/)[0],
     name: person.name,
@@ -56,15 +76,15 @@ export function canReview(entry: Recipient) {
   return !entry.hold && entry.people.length === 1 && !entry.attempt;
 }
 
-export function readyFor(entry: Recipient, draft: string) {
+export function readyFor(entry: Recipient, draft: string, category = "") {
   return canReview(entry) && entry.stage === "ready" && !!entry.permission?.source && !!draft.trim()
-    && !preview(draft, entry).missing.length;
+    && (!category || !!topSite(entry.people[0], category)) && !preview(draft, entry, category).missing.length;
 }
 
 // Pasting spreadsheet cells imports data only. No column can opt someone in.
 export function pastedEntries(input: string): Entry[] {
   return input.trim().split(/\r?\n/).filter(line => line.trim()).map((line, index) => {
-    const [name, number, email, site, visits, month, company] = line.split("\t").map(s => s.trim());
+    const [name, number, email, site, visits, month, company, category] = line.split("\t").map(s => s.trim());
     const phone = (number || "").replace(/[\s'().-]/g, "");
     const count = visits ? Number(visits.replace(/,/g, "")) : null;
     if (!name || !/^\+[1-9]\d{6,14}$/.test(phone) ||
@@ -72,7 +92,7 @@ export function pastedEntries(input: string): Entry[] {
       throw new Error(`Check row ${index + 1}. Include a name and international phone number. Visits need a site and month.`);
     }
     return { phone, people: [{ key: phone, name, company: company || "", emails: email ? [email] : [],
-      sites: site ? [{ url: /^https?:\/\//i.test(site) ? site : "https://" + site, visits: count, month: month || "" }] : [],
+      sites: site ? [{ url: /^https?:\/\//i.test(site) ? site : "https://" + site, visits: count, month: month || "", ...(category ? { category } : {}) }] : [],
     }], note: "", hold: "" };
   });
 }

@@ -3,8 +3,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { motion } from "motion/react";
 import {
-  canReview, domain, pastedEntries, stageNames, topSite,
-  type Person, type Recipient, type Snapshot, type Stage,
+  canReview, categoryCounts, domain, pastedEntries, siteCategory, stageNames, topSite,
+  type Person, type Recipient, type Site, type Snapshot, type Stage,
 } from "@/lib/outreach";
 import { ArrowLeftIcon, CheckIcon, CopyIcon, ExternalLinkIcon, FunnelIcon, GlobeIcon, MailIcon, PencilIcon, SearchIcon, SortIcon } from "./icons";
 import { WorkspaceHeader } from "./WorkspaceHeader";
@@ -20,7 +20,7 @@ const line = "border-slate-200 dark:border-neutral-800";
 const count = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
 const grid = "grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 px-4 sm:px-6 sm:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)_5rem_7rem]";
 const label = (item: Recipient) => item.people.map(p => p.name).join(" / ");
-const visits = (item: Recipient) => item.people.length === 1 ? topSite(item.people[0])?.visits ?? -1 : -1;
+const visits = (item: Recipient, category: string) => item.people.length === 1 ? topSite(item.people[0], category)?.visits ?? -1 : -1;
 
 async function request(body?: unknown) {
   const response = await fetch("/api/outreach", body ? {
@@ -51,7 +51,39 @@ function CopyValue({ value }: { value: string }) {
   </button>;
 }
 
-function Profile({ person }: { person: Person }) {
+type SetCategory = (url: string, category: string) => Promise<boolean>;
+
+function CategoryEditor({ site, busy, save }: { site: Site; busy: boolean; save: SetCategory }) {
+  const [editing, setEditing] = useState(false);
+  const [value, setValue] = useState("");
+  const trigger = useRef<HTMLButtonElement>(null);
+  const label = siteCategory(site);
+  function close() {
+    setEditing(false);
+    requestAnimationFrame(() => trigger.current?.focus());
+  }
+  if (!editing) return <button type="button" ref={trigger} aria-label={`Edit category for ${domain(site.url)} · ${label}`}
+    className="flex max-w-full items-center gap-1.5 rounded text-left text-xs font-medium text-slate-600 hover:underline focus-visible:ring-2 focus-visible:ring-accent active:opacity-70 disabled:opacity-50 dark:text-neutral-300"
+    disabled={busy} onClick={() => { setValue(label); setEditing(true); }}>
+    <span className="min-w-0 break-words">{label}</span><PencilIcon className="h-3 w-3 shrink-0" />
+  </button>;
+  return <form className="space-y-2 py-1" onSubmit={async e => {
+    e.preventDefault();
+    if (!busy && value.trim() && await save(site.url, value.trim())) close();
+  }} onKeyDown={e => { if (e.key === "Escape") { e.stopPropagation(); if (!busy) close(); } }}>
+    <label className="block text-xs font-medium">Website category
+      <input autoFocus list="outreach-categories" className={`mt-1 w-full ${field}`} maxLength={60} required disabled={busy}
+        onFocus={e => e.target.select()} value={value} onChange={e => setValue(e.target.value)} />
+    </label>
+    <p className={`text-xs ${muted}`}>Applies to everyone who listed this website.</p>
+    <div className="flex gap-2">
+      <button className={primary} disabled={busy || !value.trim() || value.trim() === label}>{busy ? "Saving…" : "Save"}</button>
+      <button type="button" className={button} disabled={busy} onClick={close}>Cancel</button>
+    </div>
+  </form>;
+}
+
+function Profile({ person, busy, setCategory }: { person: Person; busy: boolean; setCategory: SetCategory }) {
   return <section className={`space-y-4 border-b py-5 ${line}`}>
     <div>
       <h3 className="break-words text-xl font-semibold tracking-tight">{person.name}</h3>
@@ -64,11 +96,12 @@ function Profile({ person }: { person: Person }) {
       </div>) : <p className="text-sm">Not provided</p>}
     </div>
     <div>
-      <h4 className={`flex items-center gap-2 text-xs font-medium ${muted}`}><GlobeIcon className="h-4 w-4" />Website &amp; monthly traffic</h4>
+      <h4 className={`flex items-center gap-2 text-xs font-medium ${muted}`}><GlobeIcon className="h-4 w-4" />Website, category &amp; traffic</h4>
       {person.sites.map(s => <div key={s.url} className="mt-2 space-y-1">
         <a className="inline-flex max-w-full items-center gap-1 break-all text-sm font-medium hover:underline" href={s.url} target="_blank" rel="noopener noreferrer" title={s.url}>
           {domain(s.url)}<ExternalLinkIcon className="h-3.5 w-3.5 shrink-0" />
         </a>
+        <CategoryEditor site={s} busy={busy} save={setCategory} />
         {s.visits === null ? <p className={`text-xs ${muted}`}>Traffic unavailable</p> :
           <p className="text-sm"><strong>{s.visits.toLocaleString("en")}</strong> estimated visits<br /><span className={`text-xs ${muted}`}>{s.month}</span></p>}
       </div>)}
@@ -77,7 +110,8 @@ function Profile({ person }: { person: Person }) {
   </section>;
 }
 
-function Details({ item, busy, update }: {
+function Details({ item, busy, update, setCategory }: {
+  setCategory: SetCategory;
   item: Recipient; busy: boolean; update: (stage: "ready" | "excluded" | "review", source?: string) => void;
 }) {
   const [editing, setEditing] = useState(false);
@@ -89,7 +123,7 @@ function Details({ item, busy, update }: {
       <div className="ml-auto"><Badge stage={item.stage} /></div>
     </div>
     {item.hold && <p className="mt-4 rounded-lg bg-amber-50 p-3 text-sm text-amber-900 dark:bg-amber-400/10 dark:text-amber-300">{item.hold}</p>}
-    {item.people.map(p => <Profile key={p.key} person={p} />)}
+    {item.people.map(p => <Profile key={p.key} person={p} busy={busy} setCategory={setCategory} />)}
     {item.note && <p className={`mt-3 text-xs leading-5 ${muted}`}>{item.note}</p>}
     {item.attempt && <div className="mt-5 space-y-2 text-sm">
       <h3 className="font-semibold">Message · {new Date(item.attempt.at).toLocaleDateString()}</h3>
@@ -130,7 +164,7 @@ function Import({ save, busy }: { save: (command: unknown) => void; busy: boolea
     <p className={`text-sm ${muted}`}>Create a separate audience for this workspace. Importing contacts does not open chats or send messages.</p>
     <label className="block text-sm">Campaign name<input required maxLength={70} className={`${field} mt-2 w-full`} value={name} onChange={e => setName(e.target.value)} /></label>
     <label className="block text-sm">Paste rows from a spreadsheet without headers
-      <span className={`my-2 block text-xs leading-5 ${muted}`}>Start with name and international phone number (+country code). Optional columns in order are email, website, monthly visits, month and company. Use one row per number.</span>
+      <span className={`my-2 block text-xs leading-5 ${muted}`}>Start with name and international phone number (+country code). Optional columns in order are email, website, monthly visits, month, company and website category. Use one row per number.</span>
       <textarea required rows={7} className={`${field} w-full`} value={input} onChange={e => setInput(e.target.value)} />
     </label>
     {error && <p role="alert" className="text-sm text-red-600 dark:text-red-400">{error}</p>}
@@ -144,6 +178,7 @@ export function OutreachWorkspace() {
   const [busy, setBusy] = useState(false);
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState<Stage | "all">("all");
+  const [category, setCategory] = useState("");
   const [traffic, setTraffic] = useState(false);
   const [sort, setSort] = useState<"name" | "traffic">("name");
   const [phone, setPhone] = useState("");
@@ -154,24 +189,26 @@ export function OutreachWorkspace() {
 
   async function save(command?: unknown) {
     setError(""); setBusy(true);
-    try { setSnapshot(await request(command)); }
-    catch (err) { setError((err as Error).message); }
+    try { setSnapshot(await request(command)); return true; }
+    catch (err) { setError((err as Error).message); return false; }
     finally { setBusy(false); }
   }
   useEffect(() => { void save(); }, []);
   const campaign = snapshot?.campaign;
+  const categories = useMemo(() => categoryCounts(campaign?.recipients || []), [campaign]);
   const filtered = useMemo(() => {
     const query = search.trim().toLowerCase();
     const digits = /^[+\d .()-]+$/.test(query) ? query.replace(/\D/g, "") : "";
     return (campaign?.recipients || []).filter(r =>
-      (filter === "all" || filter === r.stage) && (!traffic || visits(r) >= 0) &&
+      (filter === "all" || filter === r.stage) && (!traffic || visits(r, category) >= 0) &&
+      (!category || r.people.some(p => topSite(p, category))) &&
       (!query || (digits && r.phone.includes(digits)) || r.people.some(p =>
-        [p.name, p.company, ...p.emails, ...p.sites.map(s => s.url)].join(" ").toLowerCase().includes(query)))
-    ).sort((a, b) => (sort === "traffic" ? visits(b) - visits(a) : 0) || label(a).localeCompare(label(b)));
-  }, [campaign, search, filter, traffic, sort]);
+        [p.name, p.company, ...p.emails, ...p.sites.flatMap(s => [s.url, siteCategory(s)])].join(" ").toLowerCase().includes(query)))
+    ).sort((a, b) => (sort === "traffic" ? visits(b, category) - visits(a, category) : 0) || label(a).localeCompare(label(b)));
+  }, [campaign, search, filter, traffic, sort, category]);
   const current = filtered.find(item => item.phone === phone) || filtered[0];
-  const hasFilters = Number(traffic) + Number(filter !== "all") + Number(sort !== "name");
-  const clear = () => { setFilter("all"); setTraffic(false); setSearch(""); };
+  const hasFilters = Number(traffic) + Number(filter !== "all") + Number(sort !== "name") + Number(!!category);
+  const clear = () => { setFilter("all"); setTraffic(false); setSearch(""); setCategory(""); };
   function closeProfile() {
     setMobileProfile(false);
     requestAnimationFrame(() => selected.current?.focus());
@@ -179,7 +216,7 @@ export function OutreachWorkspace() {
   const countStage = (stage: Stage) => campaign?.recipients.filter(r => r.stage === stage).length ?? 0;
   const [limit, setLimit] = useState(60);
   const list = useRef<HTMLDivElement>(null);
-  useEffect(() => { setLimit(60); list.current?.scrollTo(0, 0); setPhone(""); }, [search, filter, traffic, sort]);
+  useEffect(() => { setLimit(60); list.current?.scrollTo(0, 0); setPhone(""); }, [search, filter, traffic, sort, category]);
   useEffect(() => {
     const id = new URLSearchParams(window.location.search).get("contact");
     const target = id && campaign?.recipients[Number(id)];
@@ -213,13 +250,20 @@ export function OutreachWorkspace() {
           <div className="flex items-center gap-2 px-4 pb-4 sm:px-6">
             <label className="relative flex min-w-0 flex-1 items-center">
               <SearchIcon className={`absolute left-3 h-4 w-4 ${muted}`} />
-              <input type="search" aria-label="Search audience" className={`${field} w-full pl-9`} placeholder="Search contacts" title="Search by name, company, number, email or website" value={search} onChange={e => setSearch(e.target.value)} />
+              <input type="search" aria-label="Search audience" className={`${field} w-full pl-9`} placeholder="Search contacts" title="Search by name, company, number, email, website or category" value={search} onChange={e => setSearch(e.target.value)} />
             </label>
             <MenuDetails className="relative shrink-0">
               <summary className={`${button} ${hasFilters ? "bg-accent/10" : ""}`} aria-label={`Filters${hasFilters ? " · " + hasFilters + " active" : ""}`}>
                 <FunnelIcon className="h-4 w-4" />Filters{hasFilters ? ` (${hasFilters})` : ""}
               </summary>
-              <div className="workspace-menu w-64 space-y-3 p-3 text-sm">
+              <div className="workspace-menu w-80 space-y-3 p-3 text-sm">
+                <label className="block">Website category
+                  <select className={`mt-2 w-full ${field}`} value={category} onChange={e => setCategory(e.target.value)}>
+                    <option value="">All categories</option>
+                    {category && !categories.some(([name]) => name === category) && <option value={category}>{category} (0)</option>}
+                    {categories.map(([name, total]) => <option key={name} value={name}>{name} ({total})</option>)}
+                  </select>
+                </label>
                 <label className="block">Campaign status
                   <select className={`mt-2 w-full ${field}`} value={filter} onChange={e => setFilter(e.target.value as typeof filter)}>
                     <option value="all">All ({campaign.recipients.length})</option>
@@ -238,7 +282,7 @@ export function OutreachWorkspace() {
             <button className="flex items-center gap-1 hover:text-slate-900 dark:hover:text-white active:opacity-70" aria-label="Sort by contact name" onClick={() => setSort("name")}>
               Contacts ({filtered.length}) {sort === "name" && <SortIcon className="h-3 w-3" direction="asc" />}
             </button>
-            <span className="hidden sm:block">Website</span>
+            <span className="hidden sm:block">Website &amp; category</span>
             <button className="hidden items-center justify-end gap-1 hover:text-slate-900 active:opacity-70 sm:flex dark:hover:text-white" aria-label="Sort by monthly visits"
               onClick={() => setSort(sort === "traffic" ? "name" : "traffic")}>Visits/mo <SortIcon direction={sort === "traffic" ? "desc" : "both"} className="h-3 w-3" /></button>
             <span className="text-right">Status</span>
@@ -246,15 +290,18 @@ export function OutreachWorkspace() {
           <div className="min-h-0 flex-1 overflow-y-auto" ref={list} aria-label="Outreach contacts">
             {filtered.slice(0, limit).map(item => {
               const active = item.phone === current?.phone;
-              const site = item.people.length === 1 && topSite(item.people[0]);
+              const site = item.people.length === 1 && topSite(item.people[0], category);
               return <button key={item.phone} ref={active ? selected : undefined} aria-pressed={active} onClick={() => {
                 setPhone(item.phone); setMobileProfile(true);
                 if (window.innerWidth < 1024) requestAnimationFrame(() => back.current?.focus());
               }} className={`${grid} w-full border-b py-3 text-left text-sm transition active:bg-accent/15 focus-visible:-outline-offset-2 ${line} ${active ? "lg:bg-accent/10 lg:shadow-[inset_3px_0_0_rgb(var(--accent-rgb))]" : ""} hover:bg-slate-100 dark:hover:bg-neutral-800`}>
                 <span className="min-w-0"><span className="block truncate font-medium">{label(item)}</span>
                   <span className={`mt-0.5 block truncate text-xs ${muted}`}>{item.phone}</span></span>
-                <span className="hidden truncate sm:block">{site ? domain(site.url) : "—"}</span>
-                <span className="hidden text-right sm:block">{visits(item) < 0 ? "—" : count.format(visits(item))}</span>
+                <span className="hidden min-w-0 sm:block">{site ? <>
+                  <span className="block truncate">{domain(site.url)}</span>
+                  <span className={`mt-0.5 block break-words text-xs ${muted}`}>{siteCategory(site)}</span>
+                </> : "—"}</span>
+                <span className="hidden text-right sm:block">{!site || site.visits === null ? "—" : count.format(site.visits)}</span>
                 <span className="justify-self-end"><Badge stage={item.stage} /></span>
               </button>;
             })}
@@ -269,10 +316,13 @@ export function OutreachWorkspace() {
             <h2 className="font-semibold">Contact information</h2>
           </div>
           <motion.div key={current.phone} initial={{ opacity: 0.6 }} animate={{ opacity: 1 }} transition={{ duration: 0.15 }}>
-            <Details key={current.stage} item={current} busy={busy} update={(stage, source = "") => void save({ action: "status", revision: campaign.revision, phone: current.phone, stage, source })} />
+            <datalist id="outreach-categories">{categories.map(([name]) => <option key={name} value={name} />)}</datalist>
+            <Details key={current.stage} item={current} busy={busy}
+              setCategory={(url, category) => save({ action: "categories", revision: campaign.revision, sites: [{ url, category }] })}
+              update={(stage, source = "") => void save({ action: "status", revision: campaign.revision, phone: current.phone, stage, source })} />
           </motion.div>
         </aside>}
-        {compose && <OutreachComposer campaign={campaign} senders={snapshot.senders} scope={filtered} current={current}
+        {compose && <OutreachComposer campaign={campaign} senders={snapshot.senders} scope={filtered} current={current} category={category}
           onClose={() => setCompose(false)} request={request} onUpdate={setSnapshot} />}
       </>}
     </main>

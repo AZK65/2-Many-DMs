@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { change, outreachStore, waitForReceipt } from "./outreach-store";
-import { domain, pastedEntries, preview, readyFor, topSite } from "./outreach";
+import { categoryCounts, domain, pastedEntries, preview, readyFor, siteCategory, topSite } from "./outreach";
 
 const entry = pastedEntries("Alex Sample\t+1 (202) 555-0100\talex@example.org\texample.org\t12,345\tMarch 2026\tSample")[0];
 const other = { ...entry, phone: "+12025550101" };
@@ -56,6 +56,43 @@ test("rejects duplicates, invalid URLs and unusable imports", t => {
     assert.equal(change.safeParse({ ...audience, entries: [{ ...entry, people: [person] }] }).success, false);
   }
   assert.equal(store.read(), null);
+});
+
+test("category edits group matching websites, keep profile paths distinct and preserve holds", t => {
+  const { store } = setup(t);
+  const third = pastedEntries("Sample\t+12025550112\t\texample.org/shop\t\t\t\tRetail")[0];
+  const state = store.apply(change.parse({ ...audience, entries: [entry, { ...other, hold: "Check details" }, third] }));
+  assert.equal(siteCategory(state.recipients[0].people[0].sites[0]), "Needs review");
+  const cmd = { action: "categories", revision: 1, sites: [{ url: "https://www.example.org/", category: "Media" }] };
+  assert.equal(change.safeParse({ ...cmd, sites: [{ url: "https://example.org", category: " " }] }).success, false);
+  assert.throws(() => store.apply(change.parse({ ...cmd, sites: [...cmd.sites, { url: "https://unknown.example", category: "Other" }] })), /missing/);
+  assert.deepEqual(store.read(), state);
+  const saved = store.apply(change.parse(cmd));
+  assert.deepEqual(categoryCounts(saved.recipients), [["Media", 2], ["Retail", 1]]);
+  assert.equal(saved.recipients[1].stage, "excluded");
+  assert.equal(saved.recipients[1].people[0].sites[0].visits, 12345);
+  assert.throws(() => store.apply(change.parse(cmd)), /Refresh/);
+});
+
+test("counts numbers once and uses the matching site for traffic, personalization and send validation", t => {
+  const { store } = setup(t);
+  const person = { ...entry.people[0], sites: [
+    { ...entry.people[0].sites[0], category: "Retail" },
+    { url: "https://books.example.org", visits: 155, month: "May", category: "Books" },
+    { url: "https://more.example.org", visits: null, month: "", category: "Books" },
+  ] };
+  const draft = "Hi from {{website}}";
+  store.apply(change.parse({ ...audience, entries: [{ ...entry, people: [person] }] }));
+  store.apply({ action: "draft", revision: 1, draft });
+  const state = store.apply({ action: "status", revision: 2, phone: entry.phone, stage: "ready", source: "Test form" });
+  assert.deepEqual(categoryCounts(state.recipients), [["Books", 1], ["Retail", 1]]);
+  assert.equal(topSite(person, "Books")?.visits, 155);
+  assert.equal(readyFor(state.recipients[0], "Hi", "Missing"), false);
+  const cmd = { action: "send", revision: 3, accountId: "test", phone: entry.phone, category: "Books", confirmed: true } as const;
+  assert.throws(() => store.apply({ ...cmd, message: "Hi from example.org" }), /personalized/);
+  const message = preview(draft, state.recipients[0], cmd.category).text;
+  assert.equal(message, "Hi from books.example.org");
+  assert.equal(store.apply({ ...cmd, message }).recipients[0].stage, "sending");
 });
 
 test("personalization respects unknown data and uses the domain matching the highest visit estimate", () => {

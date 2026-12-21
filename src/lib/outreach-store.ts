@@ -3,18 +3,19 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { acquireWorkerLock } from "../../sync/worker-lock";
-import { canReview, matchOptIns, preview, readyFor, type Outreach, type Recipient } from "./outreach";
+import { canReview, matchOptIns, preview, readyFor, websiteKey, type Outreach, type Recipient } from "./outreach";
 
 const phone = z.string().regex(/^\+[1-9]\d{6,14}$/);
 const text = z.string().trim().max(500);
+const category = z.string().trim().min(1).max(60).regex(/^[^\r\n\t]+$/);
+const url = z.string().max(2048).url().refine(value => {
+  try {
+    const url = new URL(value);
+    return ["https:", "http:"].includes(url.protocol) && !!url.hostname && !url.username && !url.password;
+  } catch { return false; }
+});
 const site = z.object({
-  url: z.string().max(2048).url().refine(value => {
-    try {
-      const url = new URL(value);
-      return ["https:", "http:"].includes(url.protocol) && !!url.hostname && !url.username && !url.password;
-    } catch { return false; }
-  }),
-  visits: z.number().int().nonnegative().nullable(), month: text,
+  url, category: category.optional(), visits: z.number().int().nonnegative().nullable(), month: text,
 }).refine(s => s.visits === null || !!s.month);
 const entry = z.object({
   phone, hold: text, note: text,
@@ -27,8 +28,10 @@ export const change = z.discriminatedUnion("action", [
   z.object({ action: z.literal("import"), name: z.string().trim().min(1).max(70), entries: z.array(entry).min(1).max(5000) }),
   z.object({ action: z.literal("optIns"), revision, phones: z.array(phone).min(1).max(5000), source: text.min(1) }),
   z.object({ action: z.literal("draft"), revision, draft: z.string().max(4096) }),
+  z.object({ action: z.literal("categories"), revision, sites: z.array(z.object({ url, category })).min(1).max(5000) }),
   z.object({ action: z.literal("status"), revision, phone, stage: z.enum(["ready", "review", "excluded"]), source: text }),
-  z.object({ action: z.literal("send"), revision, phone, accountId: text.min(1), message: z.string().min(1).max(4096), confirmed: z.literal(true) }),
+  z.object({ action: z.literal("send"), revision, phone, accountId: text.min(1), category: category.optional(),
+    message: z.string().min(1).max(4096), confirmed: z.literal(true) }),
 ]);
 export type Change = z.infer<typeof change>;
 export class OutreachError extends Error {}
@@ -101,7 +104,25 @@ export function outreachStore(userId: string, root = process.env.DATA_DIR || pro
       }
       if (!state || state.revision !== cmd.revision) throw new OutreachError("The audience changed. Refresh before continuing.");
       if (cmd.action === "draft") state.draft = cmd.draft;
-      else if (cmd.action === "optIns") {
+      else if (cmd.action === "categories") {
+        const updates = new Map<string, string>();
+        for (const site of cmd.sites) {
+          const key = websiteKey(site.url);
+          if (updates.has(key) && updates.get(key) !== site.category) throw new OutreachError("Conflicting website categories.");
+          updates.set(key, site.category);
+        }
+        const remaining = new Set(updates.keys());
+        for (const recipient of state.recipients) {
+          for (const person of recipient.people) {
+            for (const site of person.sites) {
+              const key = websiteKey(site.url);
+              const label = updates.get(key);
+              if (label) { site.category = label; remaining.delete(key); }
+            }
+          }
+        }
+        if (remaining.size) throw new OutreachError("Website missing. Refresh before continuing.");
+      } else if (cmd.action === "optIns") {
         const matches = matchOptIns(state, cmd.phones);
         if (!matches.length) throw new OutreachError("No eligible phone matches.");
         const recordedAt = new Date().toISOString();
@@ -120,7 +141,7 @@ export function outreachStore(userId: string, root = process.env.DATA_DIR || pro
           } else delete item.permission;
           item.stage = cmd.stage;
         } else {
-          if (!readyFor(item, state.draft) || preview(state.draft, item).text !== cmd.message) {
+          if (!readyFor(item, state.draft, cmd.category) || preview(state.draft, item, cmd.category).text !== cmd.message) {
             throw new OutreachError("Check opt-in and the personalized message before sending.");
           }
           assertUniquePerson(state, item);

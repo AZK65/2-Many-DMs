@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useEffect, useState } from "react";
-import { domain, type Entry } from "@/lib/outreach";
+import { domain, siteCategory, type Entry } from "@/lib/outreach";
 
 type Match = { name: string; index: number; people: Entry["people"] };
 
@@ -26,6 +26,7 @@ export function OutreachContact({ conversationId }: { conversationId: string }) 
         {person.emails.map(email => <p key={email} className="break-all">{email}</p>)}
         {person.sites.map(s => <p key={s.url}>
           <a href={s.url} target="_blank" rel="noopener noreferrer" className="underline decoration-slate-400 underline-offset-2 hover:text-accent active:opacity-70 focus-visible:outline-accent">{domain(s.url)}</a>
+          <span className="block text-xs font-medium">{siteCategory(s)}</span>
           <span className="block text-xs text-slate-500 dark:text-neutral-400">{s.visits === null ? "Traffic unavailable" : `${s.visits.toLocaleString("en")} estimated visits · ${s.month}`}</span>
         </p>)}
       </div>)}
