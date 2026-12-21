@@ -3,8 +3,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { motion } from "motion/react";
 import {
-  canReview, categoryCounts, domain, pastedEntries, siteCategory, stageNames, topSite,
-  type Person, type Recipient, type Site, type Snapshot, type Stage,
+  canReview, categoryCounts, domain, merchantSearch, pastedEntries, siteCategory, siteLabel, stageNames, storeTypes, topSite,
+  type Person, type Recipient, type Site, type Snapshot, type Stage, type StoreType,
 } from "@/lib/outreach";
 import { ArrowLeftIcon, CheckIcon, CopyIcon, ExternalLinkIcon, FunnelIcon, GlobeIcon, MailIcon, PencilIcon, SearchIcon, SortIcon } from "./icons";
 import { WorkspaceHeader } from "./WorkspaceHeader";
@@ -51,39 +51,50 @@ function CopyValue({ value }: { value: string }) {
   </button>;
 }
 
-type SetCategory = (url: string, category: string) => Promise<boolean>;
+type SetCategory = (url: string, category: string, storeType: StoreType | null) => Promise<boolean>;
 
 function CategoryEditor({ site, busy, save }: { site: Site; busy: boolean; save: SetCategory }) {
   const [editing, setEditing] = useState(false);
   const [value, setValue] = useState("");
+  const [store, setStore] = useState<StoreType | "">("");
   const trigger = useRef<HTMLButtonElement>(null);
-  const label = siteCategory(site);
+  const label = siteLabel(site);
+  const merchant = value.trim().toLowerCase() === "ecom";
+  const changed = value.trim() !== siteCategory(site) || store !== (site.storeType || "");
   function close() {
     setEditing(false);
     requestAnimationFrame(() => trigger.current?.focus());
   }
   if (!editing) return <button type="button" ref={trigger} aria-label={`Edit category for ${domain(site.url)} · ${label}`}
     className="flex max-w-full items-center gap-1.5 rounded text-left text-xs font-medium text-slate-600 hover:underline focus-visible:ring-2 focus-visible:ring-accent active:opacity-70 disabled:opacity-50 dark:text-neutral-300"
-    disabled={busy} onClick={() => { setValue(label); setEditing(true); }}>
+    disabled={busy} onClick={() => { setValue(siteCategory(site)); setStore(site.storeType || ""); setEditing(true); }}>
     <span className="min-w-0 break-words">{label}</span><PencilIcon className="h-3 w-3 shrink-0" />
   </button>;
   return <form className="space-y-2 py-1" onSubmit={async e => {
     e.preventDefault();
-    if (!busy && value.trim() && await save(site.url, value.trim())) close();
+    if (!busy && changed && value.trim() && await save(site.url, value.trim(), merchant && store ? store : null)) close();
   }} onKeyDown={e => { if (e.key === "Escape") { e.stopPropagation(); if (!busy) close(); } }}>
     <label className="block text-xs font-medium">Website category
       <input autoFocus list="outreach-categories" className={`mt-1 w-full ${field}`} maxLength={60} required disabled={busy}
         onFocus={e => e.target.select()} value={value} onChange={e => setValue(e.target.value)} />
     </label>
+    {merchant && <label className="block text-xs font-medium">Store type
+      <select className={`mt-1 w-full ${field}`} disabled={busy} value={store} onChange={e => setStore(e.target.value as StoreType | "")}>
+        <option value="">Platform unconfirmed</option>
+        {storeTypes.map(type => <option key={type} value={type}>{type}</option>)}
+      </select>
+    </label>}
     <p className={`text-xs ${muted}`}>Applies to everyone who listed this website.</p>
     <div className="flex gap-2">
-      <button className={primary} disabled={busy || !value.trim() || value.trim() === label}>{busy ? "Saving…" : "Save"}</button>
+      <button className={primary} disabled={busy || !value.trim() || !changed}>{busy ? "Saving…" : "Save"}</button>
       <button type="button" className={button} disabled={busy} onClick={close}>Cancel</button>
     </div>
   </form>;
 }
 
-function Profile({ person, busy, setCategory }: { person: Person; busy: boolean; setCategory: SetCategory }) {
+function Profile({ person, busy, setCategory, category }: { person: Person; busy: boolean; setCategory: SetCategory; category: string }) {
+  const match = category && topSite(person, category);
+  const sites = match ? [match, ...person.sites.filter(site => site !== match)] : person.sites;
   return <section className={`space-y-4 border-b py-5 ${line}`}>
     <div>
       <h3 className="break-words text-xl font-semibold tracking-tight">{person.name}</h3>
@@ -97,7 +108,7 @@ function Profile({ person, busy, setCategory }: { person: Person; busy: boolean;
     </div>
     <div>
       <h4 className={`flex items-center gap-2 text-xs font-medium ${muted}`}><GlobeIcon className="h-4 w-4" />Website, category &amp; traffic</h4>
-      {person.sites.map(s => <div key={s.url} className="mt-2 space-y-1">
+      {sites.map(s => <div key={s.url} className="mt-2 space-y-1">
         <a className="inline-flex max-w-full items-center gap-1 break-all text-sm font-medium hover:underline" href={s.url} target="_blank" rel="noopener noreferrer" title={s.url}>
           {domain(s.url)}<ExternalLinkIcon className="h-3.5 w-3.5 shrink-0" />
         </a>
@@ -110,8 +121,8 @@ function Profile({ person, busy, setCategory }: { person: Person; busy: boolean;
   </section>;
 }
 
-function Details({ item, busy, update, setCategory }: {
-  setCategory: SetCategory;
+function Details({ item, busy, update, setCategory, category }: {
+  setCategory: SetCategory; category: string;
   item: Recipient; busy: boolean; update: (stage: "ready" | "excluded" | "review", source?: string) => void;
 }) {
   const [editing, setEditing] = useState(false);
@@ -123,7 +134,7 @@ function Details({ item, busy, update, setCategory }: {
       <div className="ml-auto"><Badge stage={item.stage} /></div>
     </div>
     {item.hold && <p className="mt-4 rounded-lg bg-amber-50 p-3 text-sm text-amber-900 dark:bg-amber-400/10 dark:text-amber-300">{item.hold}</p>}
-    {item.people.map(p => <Profile key={p.key} person={p} busy={busy} setCategory={setCategory} />)}
+    {item.people.map(p => <Profile key={p.key} person={p} busy={busy} setCategory={setCategory} category={category} />)}
     {item.note && <p className={`mt-3 text-xs leading-5 ${muted}`}>{item.note}</p>}
     {item.attempt && <div className="mt-5 space-y-2 text-sm">
       <h3 className="font-semibold">Message · {new Date(item.attempt.at).toLocaleDateString()}</h3>
@@ -164,7 +175,7 @@ function Import({ save, busy }: { save: (command: unknown) => void; busy: boolea
     <p className={`text-sm ${muted}`}>Create a separate audience for this workspace. Importing contacts does not open chats or send messages.</p>
     <label className="block text-sm">Campaign name<input required maxLength={70} className={`${field} mt-2 w-full`} value={name} onChange={e => setName(e.target.value)} /></label>
     <label className="block text-sm">Paste rows from a spreadsheet without headers
-      <span className={`my-2 block text-xs leading-5 ${muted}`}>Start with name and international phone number (+country code). Optional columns in order are email, website, monthly visits, month, company and website category. Use one row per number.</span>
+      <span className={`my-2 block text-xs leading-5 ${muted}`}>Start with name and international phone number (+country code). Optional columns in order are email, website, monthly visits, month, company, website category and store type. For Ecom, use Shopify, WooCommerce or Brand owner. Use one row per number.</span>
       <textarea required rows={7} className={`${field} w-full`} value={input} onChange={e => setInput(e.target.value)} />
     </label>
     {error && <p role="alert" className="text-sm text-red-600 dark:text-red-400">{error}</p>}
@@ -178,7 +189,7 @@ export function OutreachWorkspace() {
   const [busy, setBusy] = useState(false);
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState<Stage | "all">("all");
-  const [category, setCategory] = useState("");
+  const [selectedCategory, selectCategory] = useState("");
   const [traffic, setTraffic] = useState(false);
   const [sort, setSort] = useState<"name" | "traffic">("name");
   const [phone, setPhone] = useState("");
@@ -193,22 +204,44 @@ export function OutreachWorkspace() {
     catch (err) { setError((err as Error).message); return false; }
     finally { setBusy(false); }
   }
-  useEffect(() => { void save(); }, []);
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const type = params.get("store");
+    if (!params.has("contact") && params.get("category") === "Ecom") {
+      selectCategory(type ? `Ecom · ${type}` : "Ecom");
+    }
+    void save();
+  }, []);
+  function changeCategory(next: string) {
+    selectCategory(next);
+    const url = new URL(window.location.href);
+    url.searchParams.delete("contact");
+    url.searchParams.delete("category");
+    url.searchParams.delete("store");
+    if (next === "Ecom" || next.startsWith("Ecom · ")) {
+      url.searchParams.set("category", "Ecom");
+      if (next !== "Ecom") url.searchParams.set("store", next.slice("Ecom · ".length));
+    }
+    window.history.replaceState(window.history.state, "", url);
+  }
   const campaign = snapshot?.campaign;
   const categories = useMemo(() => categoryCounts(campaign?.recipients || []), [campaign]);
+  // An exact merchant search should not pick up agencies with "ecom" in their name.
+  const quickFilter = !selectedCategory || selectedCategory === "Ecom" ? merchantSearch(search) : "";
+  const category = quickFilter || selectedCategory;
   const filtered = useMemo(() => {
-    const query = search.trim().toLowerCase();
+    const query = quickFilter ? "" : search.trim().toLowerCase();
     const digits = /^[+\d .()-]+$/.test(query) ? query.replace(/\D/g, "") : "";
     return (campaign?.recipients || []).filter(r =>
       (filter === "all" || filter === r.stage) && (!traffic || visits(r, category) >= 0) &&
       (!category || r.people.some(p => topSite(p, category))) &&
       (!query || (digits && r.phone.includes(digits)) || r.people.some(p =>
-        [p.name, p.company, ...p.emails, ...p.sites.flatMap(s => [s.url, siteCategory(s)])].join(" ").toLowerCase().includes(query)))
+        [p.name, p.company, ...p.emails, ...p.sites.flatMap(s => [s.url, siteLabel(s)])].join(" ").toLowerCase().includes(query)))
     ).sort((a, b) => (sort === "traffic" ? visits(b, category) - visits(a, category) : 0) || label(a).localeCompare(label(b)));
-  }, [campaign, search, filter, traffic, sort, category]);
+  }, [campaign, search, filter, traffic, sort, category, quickFilter]);
   const current = filtered.find(item => item.phone === phone) || filtered[0];
-  const hasFilters = Number(traffic) + Number(filter !== "all") + Number(sort !== "name") + Number(!!category);
-  const clear = () => { setFilter("all"); setTraffic(false); setSearch(""); setCategory(""); };
+  const hasFilters = Number(traffic) + Number(filter !== "all") + Number(sort !== "name") + Number(!!selectedCategory);
+  const clear = () => { setFilter("all"); setTraffic(false); setSearch(""); changeCategory(""); setMobileProfile(false); };
   function closeProfile() {
     setMobileProfile(false);
     requestAnimationFrame(() => selected.current?.focus());
@@ -241,7 +274,10 @@ export function OutreachWorkspace() {
             <h1 className="flex items-center gap-2 min-w-0 text-lg font-semibold tracking-tight sm:text-2xl">
               <PlatformLogo platform="whatsapp" className="h-6 w-6" /><span className="truncate">{campaign.name}</span>
             </h1>
-            <p className={`col-span-2 row-start-2 text-xs sm:col-span-1 sm:text-sm ${muted}`}>{campaign.recipients.length} numbers · {countStage("ready")} ready · {countStage("sent")} sent</p>
+            <p className={`col-span-2 row-start-2 break-words text-xs sm:col-span-1 sm:text-sm ${muted}`}>
+              {category && <span className="font-medium text-slate-800 dark:text-neutral-200">{category} · </span>}
+              {filtered.length} {filtered.length === 1 ? "number" : "numbers"} · {filtered.filter(r => r.stage === "ready").length} ready · {filtered.filter(r => r.stage === "sent").length} sent
+            </p>
             <button className={`${primary} col-start-2 row-start-1 sm:row-span-2`} onClick={() => setCompose(true)} disabled={busy}>
               <PencilIcon className="hidden h-4 w-4 sm:block" />
               {campaign.draft ? "Edit draft" : <><span className="sm:hidden">Compose</span><span className="hidden sm:inline">Write message</span></>}
@@ -258,9 +294,12 @@ export function OutreachWorkspace() {
               </summary>
               <div className="workspace-menu w-80 space-y-3 p-3 text-sm">
                 <label className="block">Website category
-                  <select className={`mt-2 w-full ${field}`} value={category} onChange={e => setCategory(e.target.value)}>
+                  <select className={`mt-2 w-full ${field}`} value={selectedCategory} onChange={e => {
+                    if (quickFilter) setSearch("");
+                    changeCategory(e.target.value);
+                  }}>
                     <option value="">All categories</option>
-                    {category && !categories.some(([name]) => name === category) && <option value={category}>{category} (0)</option>}
+                    {selectedCategory && !categories.some(([name]) => name === selectedCategory) && <option value={selectedCategory}>{selectedCategory} (0)</option>}
                     {categories.map(([name, total]) => <option key={name} value={name}>{name} ({total})</option>)}
                   </select>
                 </label>
@@ -299,7 +338,7 @@ export function OutreachWorkspace() {
                   <span className={`mt-0.5 block truncate text-xs ${muted}`}>{item.phone}</span></span>
                 <span className="hidden min-w-0 sm:block">{site ? <>
                   <span className="block truncate">{domain(site.url)}</span>
-                  <span className={`mt-0.5 block break-words text-xs ${muted}`}>{siteCategory(site)}</span>
+                  <span className={`mt-0.5 block break-words text-xs ${muted}`}>{siteLabel(site)}</span>
                 </> : "—"}</span>
                 <span className="hidden text-right sm:block">{!site || site.visits === null ? "—" : count.format(site.visits)}</span>
                 <span className="justify-self-end"><Badge stage={item.stage} /></span>
@@ -316,9 +355,12 @@ export function OutreachWorkspace() {
             <h2 className="font-semibold">Contact information</h2>
           </div>
           <motion.div key={current.phone} initial={{ opacity: 0.6 }} animate={{ opacity: 1 }} transition={{ duration: 0.15 }}>
-            <datalist id="outreach-categories">{categories.map(([name]) => <option key={name} value={name} />)}</datalist>
-            <Details key={current.stage} item={current} busy={busy}
-              setCategory={(url, category) => save({ action: "categories", revision: campaign.revision, sites: [{ url, category }] })}
+            <datalist id="outreach-categories">
+              <option value="Ecom" />
+              {categories.filter(([name]) => name !== "Ecom" && !name.startsWith("Ecom · ")).map(([name]) => <option key={name} value={name} />)}
+            </datalist>
+            <Details key={current.stage} item={current} busy={busy} category={category}
+              setCategory={(url, category, storeType) => save({ action: "categories", revision: campaign.revision, sites: [{ url, category, storeType }] })}
               update={(stage, source = "") => void save({ action: "status", revision: campaign.revision, phone: current.phone, stage, source })} />
           </motion.div>
         </aside>}

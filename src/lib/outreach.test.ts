@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { change, outreachStore, waitForReceipt } from "./outreach-store";
-import { categoryCounts, domain, pastedEntries, preview, readyFor, siteCategory, topSite } from "./outreach";
+import { categoryCounts, domain, merchantSearch, pastedEntries, preview, readyFor, siteCategory, siteLabel, topSite } from "./outreach";
 
 const entry = pastedEntries("Alex Sample\t+1 (202) 555-0100\talex@example.org\texample.org\t12,345\tMarch 2026\tSample")[0];
 const other = { ...entry, phone: "+12025550101" };
@@ -72,6 +72,44 @@ test("category edits group matching websites, keep profile paths distinct and pr
   assert.equal(saved.recipients[1].stage, "excluded");
   assert.equal(saved.recipients[1].people[0].sites[0].visits, 12345);
   assert.throws(() => store.apply(change.parse(cmd)), /Refresh/);
+});
+
+test("Ecom groups storefronts and owners but platform filters require a matching store", t => {
+  const { store } = setup(t);
+  const entries = pastedEntries([
+    "Sam\t+12025550101\t\tshop.example.org\t150\tMay\t\tecom\tshopify",
+    "Jo\t+12025550102\t\tgroup.example.org\t\t\t\tEcom\tBrand owner",
+    "Pat\t+12025550103\t\tagency.example.org\t\t\tShopify Agency\tServices",
+    "Lee\t+12025550104\t\tother.example.org\t\t\t\tEcom",
+  ].join("\n"));
+  entries[0].people[0].sites.push({ url: "https://extra.example.org", visits: 800, month: "May", category: "Ecom", storeType: "WooCommerce" });
+  const state = store.apply(change.parse({ ...audience, entries }));
+  assert.deepEqual(categoryCounts(state.recipients), [
+    ["Ecom", 3], ["Ecom · Shopify", 1], ["Ecom · WooCommerce", 1], ["Ecom · Brand owner", 1], ["Services", 1],
+  ]);
+  const category = merchantSearch(" SHOPIFY ");
+  assert.equal(merchantSearch("ecom"), "Ecom");
+  assert.equal(merchantSearch("shopify agency"), "");
+  assert.equal(preview("{{website}}", entries[0], category).text, "shop.example.org");
+  assert.equal(topSite(entries[0].people[0], "Ecom")?.visits, 800);
+  for (const r of entries.slice(1)) assert.equal(topSite(r.people[0], category), undefined);
+  assert.throws(() => pastedEntries("Jo\t+12025550109\t\tshop.example.org\t\t\t\tAgency\tShopify"), /Ecom/);
+});
+
+test("merchant edits preserve the platform until explicitly cleared or recategorized", t => {
+  const { store } = setup(t);
+  store.apply(change.parse(audience));
+  const url = entry.people[0].sites[0].url;
+  const edit = (revision: number, fields: object) => store.apply(change.parse({
+    action: "categories", revision, sites: [{ url, category: "Ecom", ...fields }],
+  })).recipients[0].people[0].sites[0];
+  assert.equal(siteLabel(edit(1, { storeType: "Shopify" })), "Ecom · Shopify");
+  assert.equal(edit(2, {}).storeType, "Shopify");
+  assert.equal(edit(3, { storeType: null }).storeType, undefined);
+  assert.throws(() => edit(4, { category: "Services", storeType: "Shopify" }));
+  assert.throws(() => edit(4, { category: "Ecom · Shopify" }));
+  edit(4, { storeType: "WooCommerce" });
+  assert.equal(edit(5, { category: "Services" }).storeType, undefined);
 });
 
 test("counts numbers once and uses the matching site for traffic, personalization and send validation", t => {

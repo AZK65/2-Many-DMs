@@ -3,11 +3,14 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { acquireWorkerLock } from "../../sync/worker-lock";
-import { canReview, matchOptIns, preview, readyFor, websiteKey, type Outreach, type Recipient } from "./outreach";
+import { canReview, matchOptIns, preview, readyFor, storeTypes, websiteKey, type Outreach, type Recipient } from "./outreach";
 
 const phone = z.string().regex(/^\+[1-9]\d{6,14}$/);
 const text = z.string().trim().max(500);
 const category = z.string().trim().min(1).max(60).regex(/^[^\r\n\t]+$/);
+const websiteCategory = category.refine(label => !/^ecom\s*·/i.test(label))
+  .transform(label => label.toLowerCase() === "ecom" ? "Ecom" : label);
+const storeType = z.enum(storeTypes);
 const url = z.string().max(2048).url().refine(value => {
   try {
     const url = new URL(value);
@@ -15,8 +18,12 @@ const url = z.string().max(2048).url().refine(value => {
   } catch { return false; }
 });
 const site = z.object({
-  url, category: category.optional(), visits: z.number().int().nonnegative().nullable(), month: text,
-}).refine(s => s.visits === null || !!s.month);
+  url, category: websiteCategory.optional(), storeType: storeType.optional(),
+  visits: z.number().int().nonnegative().nullable(), month: text,
+}).refine(s => (s.visits === null || !!s.month) && (!s.storeType || s.category === "Ecom"));
+const classification = z.object({
+  url, category: websiteCategory, storeType: storeType.nullish(),
+}).refine(s => !s.storeType || s.category === "Ecom");
 const entry = z.object({
   phone, hold: text, note: text,
   people: z.array(z.object({
@@ -28,7 +35,7 @@ export const change = z.discriminatedUnion("action", [
   z.object({ action: z.literal("import"), name: z.string().trim().min(1).max(70), entries: z.array(entry).min(1).max(5000) }),
   z.object({ action: z.literal("optIns"), revision, phones: z.array(phone).min(1).max(5000), source: text.min(1) }),
   z.object({ action: z.literal("draft"), revision, draft: z.string().max(4096) }),
-  z.object({ action: z.literal("categories"), revision, sites: z.array(z.object({ url, category })).min(1).max(5000) }),
+  z.object({ action: z.literal("categories"), revision, sites: z.array(classification).min(1).max(5000) }),
   z.object({ action: z.literal("status"), revision, phone, stage: z.enum(["ready", "review", "excluded"]), source: text }),
   z.object({ action: z.literal("send"), revision, phone, accountId: text.min(1), category: category.optional(),
     message: z.string().min(1).max(4096), confirmed: z.literal(true) }),
@@ -105,19 +112,26 @@ export function outreachStore(userId: string, root = process.env.DATA_DIR || pro
       if (!state || state.revision !== cmd.revision) throw new OutreachError("The audience changed. Refresh before continuing.");
       if (cmd.action === "draft") state.draft = cmd.draft;
       else if (cmd.action === "categories") {
-        const updates = new Map<string, string>();
+        const updates = new Map<string, z.infer<typeof classification>>();
         for (const site of cmd.sites) {
           const key = websiteKey(site.url);
-          if (updates.has(key) && updates.get(key) !== site.category) throw new OutreachError("Conflicting website categories.");
-          updates.set(key, site.category);
+          const previous = updates.get(key);
+          if (previous && (previous.category !== site.category || previous.storeType !== site.storeType)) {
+            throw new OutreachError("Conflicting website categories.");
+          }
+          updates.set(key, site);
         }
         const remaining = new Set(updates.keys());
         for (const recipient of state.recipients) {
           for (const person of recipient.people) {
             for (const site of person.sites) {
               const key = websiteKey(site.url);
-              const label = updates.get(key);
-              if (label) { site.category = label; remaining.delete(key); }
+              const update = updates.get(key);
+              if (!update) continue;
+              site.category = update.category;
+              if (update.storeType) site.storeType = update.storeType;
+              else if (update.storeType === null || update.category !== "Ecom") delete site.storeType;
+              remaining.delete(key);
             }
           }
         }

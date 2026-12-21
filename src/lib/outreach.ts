@@ -1,4 +1,6 @@
-export type Site = { url: string; visits: number | null; month: string; category?: string };
+export const storeTypes = ["Shopify", "WooCommerce", "Brand owner"] as const;
+export type StoreType = typeof storeTypes[number];
+export type Site = { url: string; visits: number | null; month: string; category?: string; storeType?: StoreType };
 export type Person = {
   key: string;
   name: string;
@@ -30,6 +32,21 @@ export function siteCategory(site: Site) {
   return site.category || "Needs review";
 }
 
+export function siteLabel(site: Site) {
+  return site.category === "Ecom" && site.storeType ? `Ecom · ${site.storeType}` : siteCategory(site);
+}
+
+export function matchesCategory(site: Site, category: string) {
+  return !category || siteCategory(site) === category || siteLabel(site) === category;
+}
+
+export function merchantSearch(query: string) {
+  const term = query.trim().toLowerCase();
+  if (term === "ecom") return "Ecom";
+  const store = storeTypes.find(type => type.toLowerCase() === term);
+  return store ? `Ecom · ${store}` : "";
+}
+
 export function websiteKey(url: string) {
   const parsed = new URL(url);
   // Keep storefronts and profiles on the same hosting service distinct.
@@ -39,14 +56,17 @@ export function websiteKey(url: string) {
 export function categoryCounts(recipients: Recipient[]) {
   const counts = new Map<string, number>();
   for (const r of recipients) {
-    const labels = new Set(r.people.flatMap(p => p.sites.map(siteCategory)));
+    // A number can match several storefronts but must count once per filter.
+    const labels = new Set(r.people.flatMap(p => p.sites.flatMap(s => [siteCategory(s), siteLabel(s)])));
     for (const label of labels) counts.set(label, (counts.get(label) || 0) + 1);
   }
-  return [...counts.entries()].sort(([a], [b]) => a.localeCompare(b));
+  const priority = ["Ecom", ...storeTypes.map(t => `Ecom · ${t}`)];
+  const rank = (name: string) => priority.includes(name) ? priority.indexOf(name) : priority.length;
+  return [...counts.entries()].sort(([a], [b]) => rank(a) - rank(b) || a.localeCompare(b));
 }
 
 export function topSite(person: Person, category = "") {
-  const sites = category ? person.sites.filter(site => siteCategory(site) === category) : person.sites;
+  const sites = category ? person.sites.filter(site => matchesCategory(site, category)) : person.sites;
   return sites.reduce<Site | undefined>((best, site) =>
     !best || (site.visits ?? -1) > (best.visits ?? -1) ? site : best, undefined);
 }
@@ -84,15 +104,20 @@ export function readyFor(entry: Recipient, draft: string, category = "") {
 // Pasting spreadsheet cells imports data only. No column can opt someone in.
 export function pastedEntries(input: string): Entry[] {
   return input.trim().split(/\r?\n/).filter(line => line.trim()).map((line, index) => {
-    const [name, number, email, site, visits, month, company, category] = line.split("\t").map(s => s.trim());
+    const [name, number, email, site, visits, month, company, category, store] = line.split("\t").map(s => s.trim());
     const phone = (number || "").replace(/[\s'().-]/g, "");
     const count = visits ? Number(visits.replace(/,/g, "")) : null;
+    const storeType = storeTypes.find(type => type.toLowerCase() === store?.toLowerCase());
+    if (store && (!storeType || !site || category?.toLowerCase() !== "ecom")) {
+      throw new Error(`Check row ${index + 1}. Store type requires an Ecom website. Use ${storeTypes.join(", ")}.`);
+    }
     if (!name || !/^\+[1-9]\d{6,14}$/.test(phone) ||
         (count !== null && (!Number.isSafeInteger(count) || count < 0 || !site || !month))) {
       throw new Error(`Check row ${index + 1}. Include a name and international phone number. Visits need a site and month.`);
     }
     return { phone, people: [{ key: phone, name, company: company || "", emails: email ? [email] : [],
-      sites: site ? [{ url: /^https?:\/\//i.test(site) ? site : "https://" + site, visits: count, month: month || "", ...(category ? { category } : {}) }] : [],
+      sites: site ? [{ url: /^https?:\/\//i.test(site) ? site : "https://" + site, visits: count, month: month || "",
+        ...(category ? { category: category.toLowerCase() === "ecom" ? "Ecom" : category } : {}), ...(storeType ? { storeType } : {}) }] : [],
     }], note: "", hold: "" };
   });
 }
