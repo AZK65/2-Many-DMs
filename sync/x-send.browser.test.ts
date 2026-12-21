@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import puppeteer, { type Browser } from "puppeteer";
 import { XAdapter } from "./adapters/x";
-import { focusXComposer } from "./x-composer";
+import { focusXComposer, inspectXReplySurface, prepareXReply } from "./x-composer";
 
 // Synthetic native DOM only. All traffic is intercepted; these tests cannot
 // access an account or send to X.
@@ -121,56 +121,88 @@ test("clearing the draft without a native message never reports sent or repeats 
   } finally { await browser.close(); }
 });
 
-test("request replies accept once, then send from the stable regular conversation", async () => {
+// On the regular route X renders a temporary textarea while loading the
+// conversation, then swaps it for a request prompt. This also happens when
+// a stale cache already puts the conversation in General.
+async function requestFixture(browser: Browser) {
+  const page = await fixture(browser, 0, true);
+  await page.waitForSelector("pierce/textarea");
+  await page.evaluate(() => {
+    const root = document.querySelector("#chat-host")!.shadowRoot!;
+    const editor = root.querySelector("textarea")!.parentElement!;
+    const list = root.querySelector('[data-testid="dm-message-list"]')!;
+    list.innerHTML = '<div role="status" aria-label="Loading messages">Loading messages</div>';
+    const prompt = document.createElement("div");
+    prompt.dataset.testid = "dm-message-request-prompt";
+    prompt.innerHTML = '<button data-testid="dm-message-request-delete-button">Delete</button><button data-testid="dm-message-request-accept-button">Accept</button>';
+    Reflect.set(window, "accepts", 0);
+    Reflect.set(window, "premature", false);
+    editor.addEventListener("input", () => {
+      if (!Reflect.get(window, "accepted")) Reflect.set(window, "premature", true);
+    });
+    prompt.querySelectorAll("button")[1].onclick = event => {
+      Reflect.set(window, "accepts", Number(Reflect.get(window, "accepts")) + 1);
+      Reflect.set(window, "trusted", event.isTrusted);
+      setTimeout(() => {
+        Reflect.set(window, "accepted", true);
+        prompt.replaceWith(editor);
+      }, 450);
+    };
+    setTimeout(() => {
+      editor.replaceWith(prompt);
+      list.innerHTML = '<div data-testid="message-123456789012345678">Incoming request</div>';
+    }, 650);
+  });
+  return page;
+}
+
+test("a delayed Accept replaces the loading composer on both Requests and stale General chats", async () => {
   const browser = await puppeteer.launch({ channel: "chrome", headless: true });
   try {
-    const sendPage = await fixture(browser, 0, true);
-    await sendPage.evaluate(() => history.replaceState({}, "", "/i/chat/333-444"));
     const requestPage = await fixture(browser, 0, true);
-    await requestPage.evaluate(() => {
-      history.replaceState({}, "", "/i/chat/requests");
-      const root = document.querySelector('#chat-host')!.shadowRoot!;
-      root.innerHTML = '<a href="/i/chat/requests/111-222">Request</a>';
-      root.querySelector("a")!.onclick = event => {
-        event.preventDefault();
-        history.pushState({}, "", "/i/chat/requests/111-222");
-        root.innerHTML = '<div data-testid="dm-message-list"></div><button data-testid="dm-message-request-accept-button">Accept</button>';
-        root.querySelector("button")!.onclick = event => {
-          Reflect.set(window, "acceptedWithTrustedClick", event.isTrusted);
-          root.innerHTML = '<div data-testid="dm-message-list"></div>';
-        };
-      };
-    });
-    let restored = 0;
-    const adapter = Object.assign(Object.create(XAdapter.prototype), {
-      ensureReady: async () => {}, assertNotCoolingDown() {}, nativeMessageTimes: new Map(),
-      sendPage, requestPage, pageRun: 0,
-      openGeneralConversation: async (page: typeof sendPage, id: string) => {
-        assert.equal(await requestPage.evaluate(() => Reflect.get(window, "acceptedWithTrustedClick")), true);
-        await (XAdapter.prototype as any).openGeneralConversation.call(adapter, page, id);
-      },
-      restoreRequestList: async () => { restored++; },
-    }) as any;
-    const receipt = await adapter.performSend("111-222", "Request reply", undefined, { inboxCategory: "spam" });
-    assert.equal(receipt.messageExternalId, "x:11111111-1111-4111-8111-111111111111");
-    assert.deepEqual(await sendPage.evaluate(() => [Reflect.get(window, "sends"), Reflect.get(window, "sentText")]), [1, "Request reply"]);
-    assert.equal(await requestPage.evaluate(() => Reflect.get(window, "sends")), 0);
-    assert.equal(restored, 1);
-    assert.equal(adapter.busy, false);
+    await requestPage.evaluate(() => history.replaceState({}, "", "/i/chat/requests"));
+    for (const inboxCategory of ["spam", "general"]) {
+      const sendPage = await requestFixture(browser);
+      const adapter = Object.assign(Object.create(XAdapter.prototype), {
+        ensureReady: async () => {}, assertNotCoolingDown() {}, nativeMessageTimes: new Map(),
+        sendPage, requestPage, pageRun: 0, restoreRequestList: async () => {},
+      }) as any;
+      const receipt = await adapter.performSend("111-222", "Request reply", undefined, { inboxCategory });
+      assert.equal(receipt.messageExternalId, "x:11111111-1111-4111-8111-111111111111");
+      assert.deepEqual(await sendPage.evaluate(() => ["accepts", "trusted", "premature", "sends", "sentText"].map(k => Reflect.get(window, k))),
+        [1, true, false, 1, "Request reply"]);
+      assert.equal(adapter.busy, false);
+      await sendPage.close();
+    }
   } finally { await browser.close(); }
 });
 
-test("a request loading failure stops before Send instead of pretending it was accepted", async () => {
-  let restored = 0;
-  const adapter = Object.assign(Object.create(XAdapter.prototype), {
-    ensureReady: async () => {}, pageRun: 0,
-    sendPage: { url: () => 'https://x.com/i/chat', $: async () => null }, requestPage: {},
-    openRequestConversation: async () => { throw new Error('X request conversation link disappeared'); },
-    openGeneralConversation: async () => { assert.fail('must not skip acceptance'); },
-    sendFromOpenConversation: async () => { assert.fail('must not send'); },
-    restoreRequestList: async () => { restored++; },
-  }) as any;
-  await assert.rejects(adapter.performSend('111-222', 'Fixture', undefined, { inboxCategory: 'spam' }), /preparing message failed/);
-  assert.equal(restored, 1);
-  assert.equal(adapter.busy, false);
+test("reading a request on the regular route never accepts it, and a different destination cannot be accepted", async () => {
+  const browser = await puppeteer.launch({ channel: "chrome", headless: true });
+  try {
+    const page = await requestFixture(browser);
+    await page.waitForSelector('pierce/[data-testid="dm-message-request-accept-button"]', { visible: true, timeout: 3000 });
+    const adapter = Object.assign(Object.create(XAdapter.prototype), { assertNotCoolingDown() {} }) as any;
+    await adapter.openGeneralConversation(page, "111-222", false);
+    assert.equal(await inspectXReplySurface(page, "111-222", true), "request");
+    await page.evaluate(() => history.replaceState({}, "", "/i/chat/333-444"));
+    await assert.rejects(adapter.sendFromOpenConversation(page, "111-222", "Fixture"), /changed conversations/);
+    assert.deepEqual(await page.evaluate(() => [Reflect.get(window, "accepts"), Reflect.get(window, "sends")]), [0, 0]);
+  } finally { await browser.close(); }
+});
+
+test("X keeping the request prompt open stops before drafting or sending and never repeats Accept", async () => {
+  const browser = await puppeteer.launch({ channel: "chrome", headless: true });
+  try {
+    const page = await requestFixture(browser);
+    await page.waitForSelector('pierce/[data-testid="dm-message-request-accept-button"]', { visible: true, timeout: 3000 });
+    await page.evaluate(() => {
+      const root = document.querySelector("#chat-host")!.shadowRoot!;
+      root.querySelector<HTMLButtonElement>('[data-testid="dm-message-request-accept-button"]')!.onclick = () => {
+        Reflect.set(window, "accepts", Number(Reflect.get(window, "accepts")) + 1);
+      };
+    });
+    await assert.rejects(prepareXReply(page, "111-222", () => {}, { request: true, timeoutMs: 800 }), /after accepting/);
+    assert.deepEqual(await page.evaluate(() => [Reflect.get(window, "accepts"), Reflect.get(window, "sends"), Reflect.get(window, "premature")]), [1, 0, false]);
+  } finally { await browser.close(); }
 });

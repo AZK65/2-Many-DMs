@@ -105,6 +105,7 @@ test("X history repairs dates without unread inflation, duplicates, or changing 
     await warm.syncWarmConversation(() => true);
     assert.equal(warmWrites[0].body, "Complete warm reply");
     assert.equal(warmWrites[0].messageExternalId, "x:warm-native");
+    assert.equal(warmWrites[0].inboxCategory, undefined, "passive reads must not promote unaccepted requests");
     await warm.syncWarmConversation(() => false);
     assert.equal(warmWrites.length, 1, "retired/cooling/sending snapshots must not publish");
     warm.readMessageWindow = async () => {

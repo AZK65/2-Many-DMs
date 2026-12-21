@@ -20,7 +20,7 @@ import { xProfileAvatar } from "../x-contact-identity";
 import { evaluateXChat } from "../x-chat-dom";
 import { scrollXSurface } from "../x-dom-scroll";
 import { readXMessageDom, readXAttachmentBytes } from "../x-message-dom";
-import { focusXComposer, X_COMPOSER_SELECTOR } from "../x-composer";
+import { focusXComposer, inspectXReplySurface, prepareXReply, X_ACCEPT_SELECTOR, X_COMPOSER_SELECTOR } from "../x-composer";
 import { RecentChatRefresh } from "../recent-chat-refresh";
 import { nextXRepair, needsXRecentHistory, xRepairLatest, X_RECENT_REPAIR_PACE_MS, type XRepairPriority } from "../x-repair-priority";
 import { downloadNativeXFile, downloadNativeXVoice, readNativeXMessageTime } from "../x-native-media";
@@ -1017,14 +1017,15 @@ export class XAdapter implements Adapter {
     if (!valid()) return;
     await this.persistMessageWindow(chatExternalId, messages, {
       name: stored.contact.name, handle: stored.contact.handle || stored.contact.name,
-      isGroup: stored.contact.isGroup, inboxCategory: "general",
+      // A warm send tab can still be displaying an unaccepted request.
+      isGroup: stored.contact.isGroup,
     }, valid);
   }
 
   private async persistMessageWindow(
     chatExternalId: string,
     messages: ScrapedMessage[],
-    source: { name: string; handle: string; isGroup: boolean; inboxCategory: "general" | "spam" },
+    source: { name: string; handle: string; isGroup: boolean; inboxCategory?: "general" | "spam" },
     current: () => boolean
   ): Promise<{ undated: number; unavailableAttachments: number }> {
     let undated = 0;
@@ -2195,16 +2196,16 @@ export class XAdapter implements Adapter {
             await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 15000 });
           }
         }
-        const ready = await evaluateXChat(page, (path, messages, composer, needsComposer, root) => {
+        const ready = await evaluateXChat(page, (path, messages, composer, accept, needsComposer, root) => {
           if (location.pathname !== path) return false;
           const list = root.querySelector(messages);
           const input = root.querySelector(composer) as HTMLElement | null;
           if (!list) return false;
-          if (!needsComposer) return true;
+          if (!needsComposer || root.querySelector(accept)) return true;
           if (!input) return false;
           const rect = input.getBoundingClientRect();
           return rect.width > 0 && rect.height > 0;
-        }, targetPath, messageSelector, composerSelector, requireComposer)
+        }, targetPath, messageSelector, composerSelector, X_ACCEPT_SELECTOR, requireComposer)
           .catch(() => false);
         if (ready) return true;
         await delay(150);
@@ -2366,9 +2367,10 @@ export class XAdapter implements Adapter {
         where: { platform: "x", accountId: this.accountId, externalId: chatExternalId },
         select: { inboxCategory: true, contact: { select: { name: true, handle: true, isGroup: true } } },
       }) : null;
-      // A saved request may have been accepted since it entered the durable
-      // queue. Don't repeatedly search the Requests view after promotion.
-      if (stored?.inboxCategory === "general") conversation.inboxCategory = "general";
+      // Prefer a current inbox row over a stale entry in the repair queue.
+      if (!("direction" in conversation) && stored) {
+        conversation.inboxCategory = stored.inboxCategory === "spam" ? "spam" : "general";
+      }
       const observedLatest = "direction" in conversation ? conversation as XLatestPreview : undefined;
       const latest = observedLatest && (!context?.latestPreview || (observedLatest.timestamp || 0) > (context.latestPreview.timestamp || 0))
         ? observedLatest : context?.latestPreview || observedLatest;
@@ -2382,8 +2384,16 @@ export class XAdapter implements Adapter {
             ? 24
             : 40
         : 40;
+      let probingRequest = false;
       const saveWindow = async (messages: ScrapedMessage[]) => {
-        await this.persistMessageWindow(chatExternalId, messages, {
+        // A missing virtualized request row doesn't prove acceptance. The
+        // regular route can show the same incoming message and Accept prompt.
+        if (probingRequest && messages.length && this.chatPage) {
+          const state = await inspectXReplySurface(this.chatPage, chatExternalId, true).catch(() => "loading");
+          if (state === "ready") conversation.inboxCategory = "general";
+          probingRequest = false;
+        }
+        return this.persistMessageWindow(chatExternalId, messages, {
           inboxCategory: conversation.inboxCategory,
           isGroup: stored?.contact.isGroup || chatExternalId.startsWith("g"),
           name: conversation.name !== "X user" ? conversation.name : stored?.contact.name || conversation.name,
@@ -2399,7 +2409,7 @@ export class XAdapter implements Adapter {
         undefined,
         { recentOnly: context?.recentOnly, recentHistory: context?.recentHistory, sinceTimestamp: context?.sinceTimestamp, beforeTimestamp: _oldestTimestamp || undefined, count: Math.max(1, Math.min(500, _count)), targetId: context?.targetMessageId,
           latest: !context?.targetMessageId && (context?.sinceTimestamp || !_oldestTimestamp) ? latest : undefined },
-        saveWindow
+        async messages => { await saveWindow(messages); }
       );
       let history;
       try {
@@ -2410,16 +2420,11 @@ export class XAdapter implements Adapter {
         // once, never on rate limits/timeouts and never send or accept anything.
         if (conversation.inboxCategory !== "spam" || !String(error).includes("X request conversation was not found")) throw error;
         this.assertNotCoolingDown();
-        conversation.inboxCategory = "general";
+        probingRequest = true;
         history = await readHistory(false);
       }
       const { messages, covered } = history;
-      const { undated, unavailableAttachments } = await this.persistMessageWindow(chatExternalId, messages, {
-        inboxCategory: conversation.inboxCategory,
-        isGroup: stored?.contact.isGroup || chatExternalId.startsWith("g"),
-        name: conversation.name !== "X user" ? conversation.name : stored?.contact.name || conversation.name,
-        handle: stored?.contact.handle || conversation.handle || conversation.name,
-      }, () => run === this.pageRun && !this.stopping && this.outboundPending === 0);
+      const { undated, unavailableAttachments } = await saveWindow(messages);
       if (this.accountId && "timestamp" in conversation && conversation.timestamp) {
         await reconcileXConversationTime(this.accountId, chatExternalId, conversation.timestamp);
       }
@@ -2563,87 +2568,20 @@ export class XAdapter implements Adapter {
     context?: OutboundSendContext
   ): Promise<SentMessage> {
     await this.ensureReady();
-    const requestSend = context?.inboxCategory === "spam";
-    const requestPage = requestSend ? this.requestPage : undefined;
     const sendPage = this.sendPage;
-    if (!sendPage || (requestSend && !requestPage)) {
-      throw new Error("X is reconnecting");
-    }
+    if (!sendPage) throw new Error("X is reconnecting");
     const run = ++this.pageRun;
     this.busy = true;
     try {
-      if (requestSend) {
-        const generalPath = `/i/chat/${chatExternalId}`;
-        const alreadyPromoted =
-          new URL(sendPage.url()).pathname === generalPath ||
-          Boolean(await sendPage.$(xchatSelector(`a[href="${generalPath}"]`)));
-        if (!alreadyPromoted) {
-          try {
-            // The request page is kept warm and already rendered. If its row
-            // is absent after a short grace period, X has almost certainly
-            // promoted it already; the regular inbox is the source of truth.
-            await this.openRequestConversation(requestPage!, chatExternalId, 1800);
-            const acceptSelector =
-              '[data-testid="dm-message-request-accept-button"]';
-            const acceptButton = await requestPage!.$(
-              xchatSelector(acceptSelector)
-            );
-            if (acceptButton) {
-              this.assertNotCoolingDown();
-              // X ignores synthetic HTMLElement.click() for this encrypted-chat
-              // action on some sessions. Puppeteer's click emits a trusted mouse
-              // event so the request is actually promoted to the regular inbox.
-              await requestPage!.click(xchatSelector(acceptSelector));
-              const acceptDeadline = Date.now() + 15000;
-              while (
-                Date.now() < acceptDeadline &&
-                (await requestPage!.$(xchatSelector(acceptSelector)))
-              ) {
-                await delay(150);
-              }
-              if (await requestPage!.$(xchatSelector(acceptSelector))) {
-                throw new Error("X did not finish accepting the message request");
-              }
-            }
-          } catch (requestError) {
-            // A missing request can already be accepted. Other failures must
-            // stop before Send, not become a long wait for a general composer.
-            if (!/X request conversation was not found/.test(String(requestError))) {
-              throw new Error(`preparing message failed: ${String(requestError).replace(/^Error:\s*/, "")}`);
-            }
-            console.log(
-              `[x] request ${chatExternalId} was already promoted or changed: ${String(
-                requestError
-              ).replace(/^Error:\s*/, "")}`
-            );
-          }
-        } else {
-          console.log(
-            `[x] request ${chatExternalId} is already in the regular inbox`
-          );
-        }
-        // After Accept, X briefly mounts a composer inside the request route
-        // and then replaces it while promoting the chat. Typing into that
-        // transient node caused the observed detached-composer timeout. Send
-        // from the dedicated, stable regular-chat page instead.
-        try { await this.openGeneralConversation(sendPage, chatExternalId); }
-        catch (error) { throw new Error(`finding composer failed: ${String(error).replace(/^Error: /, "")}`); }
-      } else {
-        try { await this.openGeneralConversation(sendPage, chatExternalId); }
-        catch (error) { throw new Error(`finding composer failed: ${String(error).replace(/^Error: /, "")}`); }
-      }
+      // The direct chat route serves both the request prompt and the editor.
+      // Keep the entire reply on one tab: the Requests list can be virtualized,
+      // still loading, or in use by history. Its URL is never proof of consent.
+      try { await this.openGeneralConversation(sendPage, chatExternalId); }
+      catch (error) { throw new Error(`finding composer failed: ${String(error).replace(/^Error: /, "")}`); }
       return await this.sendFromOpenConversation(
-        sendPage,
-        chatExternalId,
-        body,
-        media
+        sendPage, chatExternalId, body, media, context?.inboxCategory === "spam"
       );
     } finally {
-      if (requestPage) {
-        await this.restoreRequestList(requestPage).catch((error) =>
-          console.error("[x] request list restore after send failed:", error)
-        );
-      }
       if (run === this.pageRun) this.busy = false;
     }
   }
@@ -2652,44 +2590,20 @@ export class XAdapter implements Adapter {
     page: Page,
     chatExternalId: string,
     body: string,
-    media?: OutboundMedia
+    media?: OutboundMedia,
+    request = false
   ): Promise<SentMessage> {
     let stage = "finding composer";
     const startedAt = Date.now();
     try {
-      // XChat's current composer is a textarea. Keep the older selectors as
-      // fallbacks because X rolls interface revisions out per account.
       const composerSelector = X_COMPOSER_SELECTOR;
-      const composerDeadline = Date.now() + 30000;
-      let composerReady = false;
-      while (Date.now() < composerDeadline) {
-        composerReady = await page
-          .$eval(xchatSelector(composerSelector), (element) => {
-            const rect = element.getBoundingClientRect();
-            return rect.width > 0 && rect.height > 0;
-          })
-          .catch(() => false);
-        if (composerReady) break;
-        await delay(150);
-      }
-      if (!composerReady) throw new Error("XChat composer not found");
       await page.bringToFront();
       stage = "preparing message";
-
+      await prepareXReply(page, chatExternalId, () => this.assertNotCoolingDown(), { request });
       const focusLiveComposer = () => focusXComposer(page, chatExternalId);
 
-      // Remember the rendered messages before sending. XChat later exposes the
-      // real UUID in the new bubble; returning that UUID lets the worker and
-      // the subsequent inbox echo converge on one local message row.
-      const beforeMessageIds = new Set(
-        await evaluateXChat(page, (root) => {
-          return Array.from(root.querySelectorAll('[data-testid^="message-text-"]'))
-            .map((element) =>
-              (element.getAttribute("data-testid") || "").replace("message-text-", "")
-            )
-            .filter(Boolean);
-        })
-      );
+      // Snapshot after acceptance, including attachment-only and emoji rows.
+      const beforeMessageIds = new Set((await evaluateXChat(page, readXMessageDom)).map(row => row.id));
 
       // Attach a photo/video by driving the hidden file input, then wait for
       // the preview to attach before sending.

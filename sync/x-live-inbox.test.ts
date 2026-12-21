@@ -74,7 +74,8 @@ test("failed repairs remain queued durably and respect their retry deadline", as
 test("a request accepted elsewhere falls back to the same ID in General only after not-found", async () => {
   const { adapter, page, saved } = fixture();
   adapter.busy = false;
-  adapter.chatPage = page;
+  let surface = "ready";
+  adapter.chatPage = { ...page, evaluateHandle: async () => ({ dispose: async () => {} }), evaluate: async () => surface };
   adapter.scrapeConversations = async () => [];
   adapter.parkActionPage = async () => {};
   const calls: Array<[string, boolean]> = [];
@@ -87,6 +88,10 @@ test("a request accepted elsewhere falls back to the same ID in General only aft
   assert.deepEqual(calls, [["accepted", true], ["accepted", false]]);
   assert.equal(saved[0].inboxCategory, "general");
   assert.equal(saved[0].historical, true);
+  surface = "request";
+  adapter.lastHistoryRequestAt = 0;
+  await adapter.requestHistory("still-pending", "", 0, 100, { inboxCategory: "spam" });
+  assert.equal(saved.at(-1).inboxCategory, "spam", "the regular URL can display an unaccepted chat");
   adapter.lastHistoryRequestAt = 0;
   calls.length = 0;
   adapter.scrapeMessages = async (id: string, _rounds: number, request: boolean) => { calls.push([id, request]); throw Error("X is cooling down"); };
