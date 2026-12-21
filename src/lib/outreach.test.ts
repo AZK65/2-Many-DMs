@@ -5,7 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import { runFollowUps } from "./outreach-follow-ups";
 import { change, outreachStore, waitForReceipt } from "./outreach-store";
-import { categoryCounts, domain, merchantSearch, pastedEntries, preview, readyFor, siteCategory, siteLabel, topSite } from "./outreach";
+import { categoryCounts, deliveryView, domain, matchesStatus, merchantSearch, pastedEntries, preview, readAudience,
+  readyFor, siteCategory, siteLabel, toggleCategory, topSite, writeAudience } from "./outreach";
 
 const entry = pastedEntries("Alex Sample\t+1 (202) 555-0100\talex@example.org\texample.org\t12,345\tMarch 2026\tSample")[0];
 const other = { ...entry, phone: "+12025550101" };
@@ -293,4 +294,61 @@ test("offline sends wait and ambiguous sends are never replayed", async t => {
   await runFollowUps(store, async () => "clear", fail, () => due + 86400000);
   assert.equal(calls, 1);
   assert.equal(store.read()!.recipients[0].sequence!.status, "unconfirmed");
+});
+
+test("audience choices combine categories, statuses and traffic and preserve existing owner links", () => {
+  const params = new URLSearchParams("category=Ecom&store=Brand+owner");
+  const owners = readAudience(params);
+  assert.deepEqual(owners.categories, ["Ecom · Brand owner"]);
+  const both = toggleCategory(owners.categories, "Ecom · Shopify");
+  assert.deepEqual(both, ["Ecom · Brand owner", "Ecom · Shopify"]);
+  assert.deepEqual(toggleCategory(both, "Ecom"), ["Ecom"]);
+  assert.deepEqual(toggleCategory(["Services", "Ecom"], "Ecom · Shopify"), ["Services", "Ecom · Shopify"]);
+  writeAudience(params, [...both, "Health & beauty"], ["ready", "review"], true);
+  assert.deepEqual(readAudience(params), {
+    categories: [...both, "Health & beauty"], statuses: ["ready", "review"], traffic: true,
+  });
+  writeAudience(params, [], [], false);
+  assert.equal(params.toString(), "");
+  assert.ok(matchesStatus({ ...entry, stage: "review" }, ["ready", "review"]));
+  assert.ok(matchesStatus({ ...entry, stage: "sent", sequence: { status: "waiting", steps: [], index: 0 } }, ["ready", "waiting"]));
+  assert.ok(!matchesStatus({ ...entry, stage: "excluded" }, ["review", "ready"]));
+});
+
+test("one contact matching two choices is reviewed once and only changes status when claimed", t => {
+  const { store } = setup(t);
+  const entries = pastedEntries([
+    "Sam\t+12025550101\t\tshop.example.org\t150\tMay\t\tecom\tshopify",
+    "Lee\t+12025550102\t\tother.example.org\t\t\t\tEcom",
+    "Jo\t+12025550103\t\tno-site.example.org\t\t\t\tServices",
+  ].join("\n"));
+  entries[0].people[0].sites.push(
+    { url: "https://books.example.org", visits: 800, month: "May", category: "Books" },
+    { url: "https://outside.example.org", visits: 9100, month: "May", category: "Other" },
+  );
+  const selected = ["Ecom · Shopify", "Books"];
+  store.apply(change.parse({ ...audience, entries }));
+  store.apply({ action: "optIns", revision: 1, phones: entries.map(r => r.phone), source: "Demo" });
+  const draft = "Hi {{website}}";
+  const campaign = store.apply({ action: "draft", revision: 2, draft });
+  const queue = campaign.recipients.filter(r => matchesStatus(r, ["ready", "review"]) && readyFor(r, draft, selected));
+  assert.equal(queue.length, 1);
+  const message = preview(draft, queue[0], selected).text;
+  assert.equal(message, "Hi books.example.org");
+  const cmd = { action: "send", phone: queue[0].phone, accountId: "demo", revision: 3, category: selected, message, confirmed: true };
+  assert.throws(() => store.apply(change.parse({ ...cmd, phone: entries[1].phone })), /personalized/);
+  assert.throws(() => store.apply(change.parse({ ...cmd, message: "Hi outside.example.org" })), /personalized/);
+  assert.deepEqual(store.read(), campaign);
+  const claimed = store.apply(change.parse(cmd));
+  assert.deepEqual(claimed.recipients.map(r => r.stage), ["sending", "ready", "ready"]);
+  assert.equal(deliveryView(claimed.recipients[0], Date.now()).stage, "sending");
+  const interrupted = deliveryView(claimed.recipients[0], Date.now() + 181_000);
+  assert.equal(interrupted.stage, "unconfirmed");
+  assert.equal(readyFor(interrupted, draft, selected), false);
+  assert.equal(store.read()!.recipients[0].stage, "sending");
+  assert.throws(() => store.apply(change.parse(cmd)), /Refresh/);
+  const complete = store.finish(cmd.phone, claimed.recipients[0].attempt!.id, "sent", "demo");
+  assert.deepEqual(complete.recipients.map(r => r.stage), ["sent", "ready", "ready"]);
+  assert.equal(complete.recipients.some(r => readyFor(r, draft, selected)), false);
+  assert.ok(readyFor(complete.recipients[1], draft, []));
 });

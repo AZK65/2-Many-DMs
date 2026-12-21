@@ -19,9 +19,10 @@ export type Sequence = {
   index: number;
   status: "waiting" | "sending" | "replied" | "stopped" | "complete" | "failed" | "unconfirmed";
   dueAt?: string;
+  startedAt?: string;
 };
 export const sequenceLabels: Record<Sequence["status"], string> = {
-  waiting: "Waiting for a reply", sending: "Check delivery", replied: "Replied · Follow-ups stopped",
+  waiting: "Waiting for a reply", sending: "Sending follow-up", replied: "Replied · Follow-ups stopped",
   stopped: "Follow-ups stopped", complete: "Sequence complete", failed: "Follow-up failed", unconfirmed: "Check delivery",
 };
 export type Stage = "review" | "ready" | "excluded" | "sending" | "sent" | "unconfirmed" | "failed";
@@ -36,9 +37,58 @@ export type Sender = { id: string; label: string | null };
 export type Snapshot = { campaign: Outreach | null; senders: Sender[] };
 
 export const stageNames: Record<Stage, string> = {
-  review: "Needs opt-in", ready: "Ready", excluded: "Excluded", sending: "Check delivery",
+  review: "Needs opt-in", ready: "Ready", excluded: "Excluded", sending: "Sending",
   sent: "Sent", unconfirmed: "Unconfirmed", failed: "Failed",
 };
+
+export const statusFilters = { ...stageNames, waiting: "Waiting for reply", replied: "Replied during sequence" };
+export type StatusFilter = keyof typeof statusFilters;
+export type CategorySelection = string | string[];
+
+// A worker can disappear after claiming a send. Show uncertainty after the
+// dispatch and receipt timeouts without releasing the claim or retrying.
+export function deliveryView(item: Recipient, now: number) {
+  const stale = (at?: string) => !at || now - Date.parse(at) > 180_000;
+  if (item.stage === "sending" && stale(item.attempt?.at)) return { ...item, stage: "unconfirmed" as const };
+  if (item.sequence?.status === "sending" && stale(item.sequence.startedAt)) {
+    return { ...item, sequence: { ...item.sequence, status: "unconfirmed" as const } };
+  }
+  return item;
+}
+
+export function matchesStatus(item: Recipient, filters: StatusFilter[]) {
+  return !filters.length || filters.includes(item.stage) ||
+    (item.stage === "sent" && (item.sequence?.status === "replied" || item.sequence?.status === "waiting")
+      && filters.includes(item.sequence.status));
+}
+
+export function toggleCategory(selected: string[], value: string) {
+  if (selected.includes(value)) return selected.filter(label => label !== value);
+  // The entire Ecom audience supersedes its narrower store types, and vice versa.
+  const keep = selected.filter(label => value === "Ecom" ? !label.startsWith("Ecom · ")
+    : !value.startsWith("Ecom · ") || label !== "Ecom");
+  return [...keep, value];
+}
+
+export function readAudience(params: URLSearchParams) {
+  const stores = params.getAll("store").filter(Boolean);
+  const categories = params.getAll("category").filter(Boolean).flatMap(label =>
+    label === "Ecom" && stores.length ? stores.map(store => "Ecom · " + store) : [label]);
+  const statuses = params.getAll("status").filter((value): value is StatusFilter => Object.hasOwn(statusFilters, value));
+  return { categories: [...new Set(categories)], statuses: [...new Set(statuses)], traffic: params.get("traffic") === "1" };
+}
+
+export function writeAudience(params: URLSearchParams, categories: string[], statuses: StatusFilter[], traffic: boolean) {
+  for (const key of ["contact", "category", "store", "status", "traffic"]) params.delete(key);
+  for (const label of categories) {
+    if (label.startsWith("Ecom · ")) {
+      if (!params.getAll("category").includes("Ecom")) params.append("category", "Ecom");
+      params.append("store", label.slice("Ecom · ".length));
+    } else params.append("category", label);
+  }
+  for (const status of statuses) params.append("status", status);
+  if (traffic) params.set("traffic", "1");
+}
 
 export function domain(url: string) {
   return new URL(url).hostname.replace(/^www\./, "");
@@ -85,20 +135,21 @@ export function categoryCounts(recipients: Recipient[]) {
   return [...counts.entries()].sort(([a], [b]) => rank(a) - rank(b) || a.localeCompare(b));
 }
 
-export function topSite(person: Person, category = "") {
-  const matches = person.sites.filter(site => matchesCategory(site, category));
+export function topSite(person: Person, category: CategorySelection = "") {
+  const labels = typeof category === "string" ? (category ? [category] : []) : category;
+  const matches = person.sites.filter(site => !labels.length || labels.some(label => matchesCategory(site, label)));
   // Represent an owner with its own storefronts, even if only the company has a visit estimate.
   const sites = matches.flatMap(site => {
     if (site.storeType !== "Brand owner") return [site];
     const stores = person.sites.filter(s => s.owner?.url === site.url && s.category === "Ecom" && s.storeType !== "Brand owner");
     if (!stores.length) return [site];
-    return category === "Ecom · Brand owner" ? stores : [];
+    return labels.includes("Ecom · Brand owner") ? stores.filter(s => !matches.includes(s)) : [];
   });
   return sites.reduce<Site | undefined>((best, site) =>
     !best || (site.visits ?? -1) > (best.visits ?? -1) ? site : best, undefined);
 }
 
-export function preview(draft: string, entry: Entry, category = "") {
+export function preview(draft: string, entry: Entry, category: CategorySelection = "") {
   const person = entry.people[0];
   const site = topSite(person, category);
   const fields: Record<string, string> = {
@@ -123,13 +174,13 @@ export function canReview(entry: Recipient) {
   return !entry.hold && entry.people.length === 1 && !entry.attempt;
 }
 
-export function personalizedSteps(steps: FollowUp[], entry: Entry, category = "") {
+export function personalizedSteps(steps: FollowUp[], entry: Entry, category: CategorySelection = "") {
   return steps.map(step => ({ days: step.days, text: preview(step.text, entry, category).text }));
 }
 
-export function readyFor(entry: Recipient, draft: string, category = "", steps: FollowUp[] = []) {
+export function readyFor(entry: Recipient, draft: string, category: CategorySelection = "", steps: FollowUp[] = []) {
   return canReview(entry) && entry.stage === "ready" && !!entry.permission?.source && !!draft.trim()
-    && (!category || !!topSite(entry.people[0], category)) && !preview(draft, entry, category).missing.length
+    && (!category.length || !!topSite(entry.people[0], category)) && !preview(draft, entry, category).missing.length
     && steps.every(step => !!step.text.trim() && !preview(step.text, entry, category).missing.length);
 }
 

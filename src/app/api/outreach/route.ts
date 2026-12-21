@@ -28,6 +28,9 @@ export async function GET(req: NextRequest) {
   const { store, senders, userId } = await workspace();
   const campaign = store.read();
   const conversationId = req.nextUrl.searchParams.get("conversation");
+  if (!conversationId && campaign && req.nextUrl.searchParams.get("revision") === String(campaign.revision)) {
+    return new NextResponse(null, { status: 204, headers: { "Cache-Control": "private, no-store" } });
+  }
   if (conversationId) {
     if (!campaign) return response(null);
     const chat = await prisma.conversation.findFirst({

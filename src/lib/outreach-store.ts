@@ -42,7 +42,7 @@ export const change = z.discriminatedUnion("action", [
   z.object({ action: z.literal("stopFollowUps"), revision, phone: z.union([phone, z.literal("all")]) }),
   z.object({ action: z.literal("categories"), revision, sites: z.array(classification).min(1).max(5000) }),
   z.object({ action: z.literal("status"), revision, phone, stage: z.enum(["ready", "review", "excluded"]), source: text }),
-  z.object({ action: z.literal("send"), revision, phone, accountId: text.min(1), category: category.optional(),
+  z.object({ action: z.literal("send"), revision, phone, accountId: text.min(1), category: z.union([category, z.array(category).max(5000)]).optional(),
     message: z.string().min(1).max(4096), followUps: followUps.optional(), confirmed: z.literal(true) }),
 ]);
 export type Change = z.infer<typeof change>;
@@ -226,6 +226,7 @@ export function outreachStore(userId: string, root = process.env.DATA_DIR || pro
       else {
         assertUniquePerson(state, item);
         sequence.status = "sending";
+        sequence.startedAt = new Date(now).toISOString();
         sequence.steps[sequence.index].id = id;
       }
       delete sequence.dueAt;
@@ -238,6 +239,7 @@ export function outreachStore(userId: string, root = process.env.DATA_DIR || pro
       if (!state) throw new OutreachError("Audience missing.");
       const sequence = contact(state, number).sequence;
       if (sequence?.status !== "sending" || sequence.steps[sequence.index]?.id !== id) throw new OutreachError("Sequence changed.");
+      delete sequence.startedAt;
       if (result === "sent") {
         sequence.steps[sequence.index++].sentAt = new Date(now).toISOString();
         scheduleNext(sequence, now);

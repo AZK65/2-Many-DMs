@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { matchOptIns, personalizedSteps, preview, readyFor, type FollowUp, type Outreach, type Recipient, type Sender, type Snapshot } from "@/lib/outreach";
+import { matchOptIns, personalizedSteps, preview, readyFor, stageNames, type FollowUp, type Outreach, type Recipient, type Sender, type Snapshot } from "@/lib/outreach";
 import { CloseIcon, SendIcon } from "./icons";
 
 const secondary = "rounded-lg border border-slate-200 px-3 py-2 text-sm font-medium hover:bg-slate-100 dark:border-neutral-700 dark:hover:bg-neutral-800";
@@ -14,7 +14,7 @@ const suggestions = [
   { days: 3, text: "I’ll leave it here, {{firstName}}. Happy to pick this up later if the timing works better." },
 ];
 
-function StepPreview({ steps, recipient, category }: { steps: FollowUp[]; recipient: Recipient; category: string }) {
+function StepPreview({ steps, recipient, category }: { steps: FollowUp[]; recipient: Recipient; category: string[] }) {
   return <>{steps.map((step, i) => {
     const shown = preview(step.text, recipient, category);
     return <div key={i} className="mt-3 border-l-2 border-accent pl-3 text-sm">
@@ -27,9 +27,10 @@ function StepPreview({ steps, recipient, category }: { steps: FollowUp[]; recipi
   })}</>;
 }
 
-export function OutreachComposer({ campaign, scope, current, category, senders, request, onUpdate, onClose }: {
-  campaign: Outreach; scope: Recipient[]; current?: Recipient; category: string; senders: Sender[];
-  request: (body: unknown) => Promise<Snapshot | { recipient: Recipient; revision: number }>;
+export function OutreachComposer({ campaign, scope, current, category, audienceLabel, senders, request, onUpdate, onRunning, onClose }: {
+  campaign: Outreach; scope: Recipient[]; current?: Recipient; category: string[]; senders: Sender[];
+  audienceLabel: string; onRunning: (value: boolean) => void;
+  request: (body?: unknown) => Promise<Snapshot | { recipient: Recipient; revision: number }>;
   onUpdate: (snapshot: Snapshot) => void; onClose: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
@@ -51,12 +52,16 @@ export function OutreachComposer({ campaign, scope, current, category, senders, 
   const [confirmed, setConfirmed] = useState(false);
   const [saving, setSaving] = useState(false);
   const [progress, setProgress] = useState("");
+  const [batch, setBatch] = useState<Recipient[]>([]);
+  const finished = !!batch.length && !progress;
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const busy = saving || !!progress;
   const changed = draft !== campaign.draft || JSON.stringify(steps) !== JSON.stringify(campaign.followUps ?? []);
   const ready = scope.filter(r => r.stage === "ready");
   const queue = ready.filter(r => readyFor(r, draft, category, steps));
+  // A Ready-only view shrinks during sending. Keep the reviewed rows and order visible.
+  const stages = new Map(campaign.recipients.map(r => [r.phone, r.stage]));
   const samples = scope.filter(r => r.people.length === 1);
   const example = samples.find(r => r.phone === sample) ?? samples[0];
   const message = example && preview(draft, example, category);
@@ -117,17 +122,21 @@ export function OutreachComposer({ campaign, scope, current, category, senders, 
   async function launch() {
     if (!confirmed || changed || !account || !review || busy || !queue.length) return;
     stopped.current = false;
+    setBatch(queue); onRunning(true);
     setError(""); setNotice(""); setConfirmed(false);
     let state = campaign;
     let sent = 0;
     try {
       for (const recipient of queue) {
         if (stopped.current) break;
-        setProgress(`Sending ${sent + 1} of ${queue.length}`);
+        setProgress(`${sent + 1} of ${queue.length} · ${recipient.people[0].name}`);
         const result = await request({ action: "send", revision: state.revision, confirmed: true, accountId: account,
-          phone: recipient.phone, category: category || undefined, message: preview(state.draft, recipient, category).text,
+          phone: recipient.phone, category: category.length ? category : undefined, message: preview(state.draft, recipient, category).text,
           followUps: personalizedSteps(steps, recipient, category) });
         if (!("recipient" in result)) throw new Error("Refresh and check delivery.");
+        if (result.revision !== state.revision + 2) {
+          throw new Error("The campaign changed during delivery. Check the latest status before continuing.");
+        }
         state = { ...state, revision: result.revision, recipients: state.recipients.map(r =>
           r.phone === recipient.phone ? result.recipient : r) };
         onUpdate({ campaign: state, senders });
@@ -136,15 +145,18 @@ export function OutreachComposer({ campaign, scope, current, category, senders, 
       }
       setNotice(`${stopped.current && sent < queue.length ? "Stopped. " : ""}${sent} of ${queue.length} messages sent.`);
     } catch (e) {
+      // Reconcile a lost response without reissuing the send.
+      const latest = await request().catch(() => null);
+      if (latest && "campaign" in latest) onUpdate(latest);
       setError(`Stopped after ${sent} confirmed sends. ${(e as Error).message} Refresh before trying again.`);
-    } finally { setProgress(""); setReview(false); }
+    } finally { setProgress(""); onRunning(false); }
   }
 
   return <dialog ref={dialog} aria-labelledby="outreach-draft" onCancel={e => { e.preventDefault(); close(); }}
     className="m-auto max-h-[90dvh] w-[calc(100%-2rem)] max-w-2xl overflow-y-auto rounded-2xl bg-white p-0 text-slate-900 shadow-xl backdrop:bg-black/40 dark:bg-neutral-900 dark:text-white [&_button:active]:scale-[.98] [&_button:disabled]:cursor-not-allowed [&_button:disabled]:opacity-50">
     <div className="flex items-center justify-between gap-4 border-b border-slate-200 p-5 dark:border-neutral-800">
-      <div className="min-w-0"><h2 className="text-lg font-semibold" id="outreach-draft">{matching ? "Match opt-ins" : review ? "Review recipients" : "WhatsApp sequence"}</h2>
-        <p className={`break-words ${muted}`}>{campaign.name} · {category && `${category} · `}{scope.length} in this view</p></div>
+      <div className="min-w-0"><h2 className="text-lg font-semibold" id="outreach-draft">{matching ? "Match opt-ins" : finished ? "Outreach results" : progress ? "Sending messages" : review ? "Review recipients" : "WhatsApp sequence"}</h2>
+        <p className={`break-words ${muted}`}>{campaign.name} · {audienceLabel && `${audienceLabel} · `}{batch.length ? `${batch.length} reviewed` : `${scope.length} in this view`}</p></div>
       <button aria-label="Close message" className="rail-control" disabled={busy} onClick={close}><CloseIcon className="h-5 w-5" /></button>
     </div>
     <div className="space-y-4 p-5">
@@ -163,22 +175,27 @@ export function OutreachComposer({ campaign, scope, current, category, senders, 
         </ul>}
       </> : review ? <>
         <label className="block text-sm font-medium">Send from
-          <select className={field} disabled={busy} value={account} onChange={e => { setAccount(e.target.value); setConfirmed(false); }}>
+          <select className={field} disabled={busy || finished} value={account} onChange={e => { setAccount(e.target.value); setConfirmed(false); }}>
             {senders.map((s, i) => <option key={s.id} value={s.id}>{s.label || `WhatsApp account ${i + 1}`}</option>)}
           </select>
         </label>
-        {!!steps.length && <p className={muted}>Send the first message now. Follow-ups run automatically after each confirmed send and stop on a reply or a manual message in the same chat.</p>}
+        {!!steps.length && !finished && <p className={muted}>Send the first message now. Follow-ups run automatically after each confirmed send and stop on a reply or a manual message in the same chat.</p>}
         <div className="max-h-[40dvh] divide-y divide-slate-200 overflow-y-auto dark:divide-neutral-800">
-          {queue.map(r => <div key={r.phone} className="space-y-1 py-3 text-sm">
-            <strong>{r.people[0].name}</strong> <span className={muted}>{r.phone}</span>
+          {(batch.length ? batch : queue).map(r => <div key={r.phone} className="space-y-1 py-3 text-sm">
+            <div className="flex flex-wrap items-center justify-between gap-1">
+              <span><strong>{r.people[0].name}</strong> <span className={muted}>{r.phone}</span></span>
+              <span className="rounded-md bg-slate-100 px-2 py-1 text-xs font-medium dark:bg-neutral-800" aria-live="polite">
+                {stageNames[stages.get(r.phone) ?? r.stage]}
+              </span>
+            </div>
             <p className="whitespace-pre-wrap break-words">{preview(draft, r, category).text}</p>
             <StepPreview steps={steps} recipient={r} category={category} />
           </div>)}
         </div>
-        {progress ? <p role="status">{progress} · Keep this page open.</p> :
+        {finished ? null : progress ? <p className="break-words" role="status">{progress} · Keep this page open.</p> :
           <label className="flex items-start gap-2 text-sm">
             <input type="checkbox" className="mt-1" checked={confirmed} onChange={e => setConfirmed(e.target.checked)} />
-            <span>I reviewed these messages{steps.length ? " and authorize the scheduled follow-ups" : ""}. I confirm that all {queue.length} recipients opted in to WhatsApp marketing.</span>
+            <span>I reviewed these messages{steps.length ? " and authorize the scheduled follow-ups" : ""}. I confirm that {queue.length === 1 ? "this recipient" : `all ${queue.length} recipients`} opted in to WhatsApp marketing.</span>
           </label>}
       </> : <>
         <label className="block text-sm font-medium">Step 1 · Send now
@@ -243,7 +260,7 @@ export function OutreachComposer({ campaign, scope, current, category, senders, 
           {saving ? "Recording…" : `Confirm ${matches.length} opt-ins`}
         </button>
       </> : progress ? <button className={secondary} onClick={() => { stopped.current = true; setProgress("Stopping after this message"); }}>Stop after this message</button> :
-        review ? <>
+        finished ? <button className={primary} onClick={onClose}>Done</button> : review ? <>
           <button className={secondary} onClick={() => { setReview(false); setConfirmed(false); }}>Back</button>
           <button className={primary} disabled={!account || !confirmed || !queue.length} onClick={launch}><SendIcon className="h-4 w-4" />{steps.length ? "Start sequence for" : "Send to"} {queue.length}</button>
         </> : <>
