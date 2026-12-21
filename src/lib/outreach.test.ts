@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { runFollowUps } from "./outreach-follow-ups";
 import { change, outreachStore, waitForReceipt } from "./outreach-store";
 import { categoryCounts, domain, merchantSearch, pastedEntries, preview, readyFor, siteCategory, siteLabel, topSite } from "./outreach";
 
@@ -209,4 +210,87 @@ test("permission lists skip unrecognized, excluded, ambiguous and duplicate reci
   assert.deepEqual(result.recipients.map(r => r.stage), ["review", "review", "ready", "excluded"]);
   assert.equal(result.recipients[2].permission?.source, "form");
   assert.throws(() => store.apply({ action: "optIns", revision: 2, phones: [held.phone], source: "form" }), /eligible/);
+});
+
+const steps = [{ days: 2, text: "Hello {{firstName}}" }, { days: 3, text: "Last check" }];
+function prepare(t: test.TestContext) {
+  const { store } = setup(t);
+  store.apply(change.parse(audience));
+  store.apply(change.parse({ action: "draft", revision: 1, draft: "Hi", followUps: steps }));
+  store.apply({ action: "status", revision: 2, phone: entry.phone, stage: "ready", source: "Sample form" });
+  const cmd = { action: "send", revision: 3, phone: entry.phone, accountId: "sender", confirmed: true, message: "Hi",
+    followUps: [{ days: 2, text: "Hello Alex" }, steps[1]] } as const;
+  const launch = (result: "sent" | "failed" | "unconfirmed" = "sent") => {
+    const item = store.apply(change.parse(cmd)).recipients[0];
+    return store.finish(entry.phone, item.attempt!.id, result, "chat", "12025550100@c.us").recipients[0];
+  };
+  return { store, cmd, launch };
+}
+
+test("requires explicit review of personalized messages and waits, and a confirmed first send", t => {
+  const { store, cmd, launch } = prepare(t);
+  for (const followUps of [undefined, [], steps, [{ days: 1, text: "Hello Alex" }, steps[1]]]) {
+    assert.throws(() => store.apply(change.parse({ ...cmd, followUps })), /Review the follow-up/);
+  }
+  for (const followUps of [[...steps, steps[0]], [{ days: 0, text: "Hi" }], [{ days: 1, text: " " }]]) {
+    assert.equal(change.safeParse({ ...cmd, followUps }).success, false);
+  }
+  assert.equal(readyFor(store.read()!.recipients[0], "Hi", "", [{ days: 1, text: "{{unknown}}" }]), false);
+  assert.equal(launch("unconfirmed").sequence?.dueAt, undefined);
+  assert.equal(prepare(t).launch("failed").sequence?.status, "stopped");
+});
+
+test("confirmed steps run once at the reviewed delay, independent of later draft edits", async t => {
+  const { store, launch } = prepare(t);
+  const first = launch();
+  const due = Date.parse(first.sequence!.dueAt!);
+  assert.ok(due >= Date.parse(first.attempt!.at) + 2 * 86400000);
+  store.apply({ action: "draft", revision: 5, draft: "New", followUps: [] });
+  const delivered: string[] = [];
+  const tick = (time: number) => runFollowUps(store, async () => "clear", async (_item, id, text) => {
+    assert.ok(id.startsWith("client_"));
+    delivered.push(text);
+    return "sent";
+  }, () => time);
+  await tick(due - 1);
+  assert.equal(delivered.length, 0);
+  await Promise.all([tick(due), tick(due)]);
+  assert.deepEqual(delivered, ["Hello Alex"]);
+  const next = store.read()!.recipients[0].sequence!;
+  assert.equal(next.index, 1);
+  assert.equal(Date.parse(next.dueAt!), due + 3 * 86400000);
+  await tick(due + 3 * 86400000);
+  assert.deepEqual(delivered, ["Hello Alex", "Last check"]);
+  assert.equal(store.read()!.recipients[0].sequence!.status, "complete");
+});
+
+test("replies during the wait and immediately before dispatch, manual sends and cancellations stop follow-ups", async t => {
+  let dispatches = 0;
+  const dispatch = async () => { dispatches++; return "sent" as const; };
+  for (const reason of ["replied", "stopped", "late", "all", "individual"] as const) {
+    const { store, launch } = prepare(t);
+    const item = launch();
+    const due = Date.parse(item.sequence!.dueAt!);
+    if (reason === "all" || reason === "individual") {
+      store.apply({ action: "stopFollowUps", revision: 5, phone: reason === "all" ? "all" : entry.phone });
+    }
+    let checks = 0;
+    await runFollowUps(store, async () => reason === "late" ? (checks++ ? "replied" : "clear")
+      : reason === "stopped" || reason === "replied" ? reason : "clear", dispatch, () => reason === "replied" ? due - 1 : due);
+    assert.equal(store.read()!.recipients[0].sequence!.status, reason === "late" || reason === "replied" ? "replied" : "stopped");
+  }
+  assert.equal(dispatches, 0);
+});
+
+test("offline sends wait and ambiguous sends are never replayed", async t => {
+  const { store, launch } = prepare(t);
+  const due = Date.parse(launch().sequence!.dueAt!);
+  let calls = 0;
+  const fail = async () => { calls++; throw new Error("Receipt lost"); };
+  await runFollowUps(store, async () => "offline", fail, () => due);
+  assert.equal(store.read()!.recipients[0].sequence!.status, "waiting");
+  await runFollowUps(store, async () => "clear", fail, () => due);
+  await runFollowUps(store, async () => "clear", fail, () => due + 86400000);
+  assert.equal(calls, 1);
+  assert.equal(store.read()!.recipients[0].sequence!.status, "unconfirmed");
 });

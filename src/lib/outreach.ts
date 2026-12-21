@@ -13,13 +13,25 @@ export type Person = {
   sites: Site[];
 };
 export type Entry = { phone: string; people: Person[]; note: string; hold: string };
+export type FollowUp = { days: number; text: string };
+export type Sequence = {
+  steps: (FollowUp & { id?: string; sentAt?: string })[];
+  index: number;
+  status: "waiting" | "sending" | "replied" | "stopped" | "complete" | "failed" | "unconfirmed";
+  dueAt?: string;
+};
+export const sequenceLabels: Record<Sequence["status"], string> = {
+  waiting: "Waiting for a reply", sending: "Check delivery", replied: "Replied · Follow-ups stopped",
+  stopped: "Follow-ups stopped", complete: "Sequence complete", failed: "Follow-up failed", unconfirmed: "Check delivery",
+};
 export type Stage = "review" | "ready" | "excluded" | "sending" | "sent" | "unconfirmed" | "failed";
 export type Recipient = Entry & {
   stage: Stage;
   permission?: { source: string; recordedAt: string };
-  attempt?: { id: string; at: string; text: string; accountId: string; conversationId?: string };
+  attempt?: { id: string; at: string; text: string; accountId: string; conversationId?: string; externalId?: string };
+  sequence?: Sequence;
 };
-export type Outreach = { name: string; revision: number; draft: string; recipients: Recipient[] };
+export type Outreach = { name: string; revision: number; draft: string; followUps?: FollowUp[]; recipients: Recipient[] };
 export type Sender = { id: string; label: string | null };
 export type Snapshot = { campaign: Outreach | null; senders: Sender[] };
 
@@ -111,9 +123,14 @@ export function canReview(entry: Recipient) {
   return !entry.hold && entry.people.length === 1 && !entry.attempt;
 }
 
-export function readyFor(entry: Recipient, draft: string, category = "") {
+export function personalizedSteps(steps: FollowUp[], entry: Entry, category = "") {
+  return steps.map(step => ({ days: step.days, text: preview(step.text, entry, category).text }));
+}
+
+export function readyFor(entry: Recipient, draft: string, category = "", steps: FollowUp[] = []) {
   return canReview(entry) && entry.stage === "ready" && !!entry.permission?.source && !!draft.trim()
-    && (!category || !!topSite(entry.people[0], category)) && !preview(draft, entry, category).missing.length;
+    && (!category || !!topSite(entry.people[0], category)) && !preview(draft, entry, category).missing.length
+    && steps.every(step => !!step.text.trim() && !preview(step.text, entry, category).missing.length);
 }
 
 // Pasting spreadsheet cells imports data only. No column can opt someone in.

@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { motion } from "motion/react";
 import {
-  canReview, categoryCounts, domain, merchantSearch, pastedEntries, siteCategory, siteDescription, siteLabel, stageNames, storeTypes, topSite,
+  canReview, categoryCounts, domain, merchantSearch, pastedEntries, sequenceLabels, siteCategory, siteDescription, siteLabel, stageNames, storeTypes, topSite,
   type Person, type Recipient, type Site, type Snapshot, type Stage, type StoreType,
 } from "@/lib/outreach";
 import { ArrowLeftIcon, CheckIcon, CopyIcon, FunnelIcon, GlobeIcon, MailIcon, PencilIcon, SearchIcon, SortIcon } from "./icons";
@@ -117,18 +117,30 @@ function Profile({ person, busy, setCategory, category }: { person: Person; busy
   </section>;
 }
 
-function Details({ item, busy, update, setCategory, category }: {
-  setCategory: SetCategory; category: string;
+function Details({ item, busy, update, setCategory, category, stop }: {
+  setCategory: SetCategory; category: string; stop: () => void;
   item: Recipient; busy: boolean; update: (stage: "ready" | "excluded" | "review", source?: string) => void;
 }) {
   const [editing, setEditing] = useState(false);
   const [source, setSource] = useState("");
+  const sequence = item.sequence;
   return <div className="px-5 pb-10">
     <div className={`flex items-center gap-2 border-b py-4 ${line}`}>
       <PlatformLogo platform="whatsapp" className="h-5 w-5" />
       <span className="text-sm font-medium">{item.phone}</span><CopyValue value={item.phone} />
       <div className="ml-auto"><Badge stage={item.stage} /></div>
     </div>
+    {sequence && <section className={`space-y-2 border-b py-4 text-sm ${line}`}>
+      <h3 className="font-semibold">{sequenceLabels[sequence.status]}</h3>
+      {sequence.steps.map((step, i) => <div key={i}>
+        <p className={`text-xs ${muted}`}>Step {i + 2} · {step.sentAt ? "Sent " + new Date(step.sentAt).toLocaleString()
+          : sequence.status === "waiting" ? i === sequence.index && sequence.dueAt ? "Due " + new Date(sequence.dueAt).toLocaleString()
+            : `After ${step.days} more ${step.days === 1 ? "day" : "days"} without a reply`
+          : i === sequence.index && step.id ? sequenceLabels[sequence.status] : "Not scheduled"}</p>
+        <p className="whitespace-pre-wrap break-words">{step.text}</p>
+      </div>)}
+      {sequence.status === "waiting" && <button disabled={busy} className={button} onClick={stop}>Stop follow-ups</button>}
+    </section>}
     {item.hold && <p className="mt-4 rounded-lg bg-amber-50 p-3 text-sm text-amber-900 dark:bg-amber-400/10 dark:text-amber-300">{item.hold}</p>}
     {item.people.map(p => <Profile key={p.key} person={p} busy={busy} setCategory={setCategory} category={category} />)}
     {item.note && <p className={`mt-3 text-xs leading-5 ${muted}`}>{item.note}</p>}
@@ -184,7 +196,7 @@ export function OutreachWorkspace() {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [search, setSearch] = useState("");
-  const [filter, setFilter] = useState<Stage | "all">("all");
+  const [filter, setFilter] = useState<Stage | "all" | "waiting" | "replied">("all");
   const [selectedCategory, selectCategory] = useState("");
   const [traffic, setTraffic] = useState(false);
   const [sort, setSort] = useState<"name" | "traffic">("name");
@@ -221,6 +233,18 @@ export function OutreachWorkspace() {
     window.history.replaceState(window.history.state, "", url);
   }
   const campaign = snapshot?.campaign;
+  const waiting = campaign?.recipients.filter(r => r.sequence?.status === "waiting").length ?? 0;
+  const replied = campaign?.recipients.filter(r => r.sequence?.status === "replied").length ?? 0;
+  useEffect(() => {
+    if (busy || compose || !campaign?.recipients.some(r => ["waiting", "sending"].includes(r.sequence?.status ?? ""))) return;
+    let active = true;
+    const timer = setInterval(() => {
+      if (!document.hidden) void request().then(data => {
+        if (active && data.campaign?.revision > campaign.revision) setSnapshot(data);
+      }).catch(() => { /* Keep the last known state when offline. */ });
+    }, 60_000);
+    return () => { active = false; clearInterval(timer); };
+  }, [busy, compose, campaign]);
   const categories = useMemo(() => categoryCounts(campaign?.recipients || []), [campaign]);
   // An exact merchant search should not pick up agencies with "ecom" in their name.
   const quickFilter = !selectedCategory || selectedCategory === "Ecom" ? merchantSearch(search) : "";
@@ -229,7 +253,8 @@ export function OutreachWorkspace() {
     const query = quickFilter ? "" : search.trim().toLowerCase();
     const digits = /^[+\d .()-]+$/.test(query) ? query.replace(/\D/g, "") : "";
     return (campaign?.recipients || []).filter(r =>
-      (filter === "all" || filter === r.stage) && (!traffic || visits(r, category) >= 0) &&
+      (filter === "all" || filter === r.stage || ((filter === "waiting" || filter === "replied") && filter === r.sequence?.status))
+      && (!traffic || visits(r, category) >= 0) &&
       (!category || r.people.some(p => topSite(p, category))) &&
       (!query || (digits && r.phone.includes(digits)) || r.people.some(p =>
         [p.name, p.company, ...p.emails, ...p.sites.flatMap(s => [s.url, siteLabel(s)])].join(" ").toLowerCase().includes(query)))
@@ -302,6 +327,8 @@ export function OutreachWorkspace() {
                 <label className="block">Campaign status
                   <select className={`mt-2 w-full ${field}`} value={filter} onChange={e => setFilter(e.target.value as typeof filter)}>
                     <option value="all">All ({campaign.recipients.length})</option>
+                    <option value="waiting">Waiting for reply ({waiting})</option>
+                    <option value="replied">Replied during sequence ({replied})</option>
                     {(Object.keys(stageNames) as Stage[]).map(s => <option key={s} value={s}>{stageNames[s]} ({countStage(s)})</option>)}
                   </select>
                 </label>
@@ -310,6 +337,9 @@ export function OutreachWorkspace() {
                   {sort === "traffic" ? "Sort by name" : "Sort by highest traffic"}
                 </button>
                 <button className="workspace-menu-item w-full text-left" onClick={() => { clear(); setSort("name"); }} data-close-menu>Reset view</button>
+                {waiting > 0 && <button className="workspace-menu-item w-full text-left" disabled={busy} data-close-menu
+                  onClick={() => { if (window.confirm(`Stop pending follow-ups for all ${waiting} numbers in this campaign, including those outside this view?`))
+                    void save({ action: "stopFollowUps", revision: campaign.revision, phone: "all" }); }}>Stop all pending follow-ups ({waiting})</button>}
               </div>
             </MenuDetails>
           </div>
@@ -337,7 +367,9 @@ export function OutreachWorkspace() {
                   <span className={`mt-0.5 block break-words text-xs ${muted}`}>{siteDescription(site)}</span>
                 </> : "—"}</span>
                 <span className="hidden text-right sm:block">{!site || site.visits === null ? "—" : count.format(site.visits)}</span>
-                <span className="justify-self-end"><Badge stage={item.stage} /></span>
+                <span className="min-w-0 justify-self-end text-right"><Badge stage={item.stage} />
+                  {item.sequence && <span className={`mt-1 block max-w-28 text-xs ${muted}`}>{sequenceLabels[item.sequence.status]}</span>}
+                </span>
               </button>;
             })}
             {limit < filtered.length && <button className="workspace-menu-item my-2 w-full" onClick={() => setLimit(n => n + 60)}>Show more contacts</button>}
@@ -356,6 +388,7 @@ export function OutreachWorkspace() {
               {categories.filter(([name]) => name !== "Ecom" && !name.startsWith("Ecom · ")).map(([name]) => <option key={name} value={name} />)}
             </datalist>
             <Details key={current.stage} item={current} busy={busy} category={category}
+              stop={() => void save({ action: "stopFollowUps", revision: campaign.revision, phone: current.phone })}
               setCategory={(url, category, storeType) => save({ action: "categories", revision: campaign.revision, sites: [{ url, category, storeType }] })}
               update={(stage, source = "") => void save({ action: "status", revision: campaign.revision, phone: current.phone, stage, source })} />
           </motion.div>

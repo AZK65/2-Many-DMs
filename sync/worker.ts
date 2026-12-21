@@ -1243,6 +1243,20 @@ function startAutomationScheduler() {
     }
   };
   setInterval(tick, 5 * 60 * 1000); // check every 5 minutes
+  // Follow-ups use the original WhatsApp conversation and the web app's delivery receipts.
+  let checkingOutreach = false;
+  setInterval(async () => {
+    if (checkingOutreach || !initialized || shuttingDown || process.env.MARKETING_ONLY === "1") return;
+    if (!fs.existsSync(path.join(process.env.DATA_DIR || process.cwd(), ".local", "outreach"))) return;
+    checkingOutreach = true;
+    try {
+      const result = await fetch(`${webUrl}/api/outreach`, {
+        method: "POST", headers: { "x-outreach-tick": "1" }, redirect: "error", signal: AbortSignal.timeout(240_000),
+      });
+      if (!result.ok) console.warn("[outreach] follow-up check failed", result.status);
+    } catch { console.warn("[outreach] follow-up check unavailable"); }
+    finally { checkingOutreach = false; }
+  }, 5 * 60 * 1000);
   console.log("[automations] scheduler started");
 }
 

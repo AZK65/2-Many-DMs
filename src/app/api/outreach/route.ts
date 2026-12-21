@@ -3,6 +3,8 @@ import { prisma, prismaReady } from "@/lib/db";
 import { getCurrentUser } from "@/lib/currentUser";
 import { change, OutreachError, outreachStore, waitForReceipt } from "@/lib/outreach-store";
 import { sameSetupOrigin } from "@/lib/setup-origin";
+import { runFollowUps } from "@/lib/outreach-follow-ups";
+import type { Recipient } from "@/lib/outreach";
 import { POST as openDirectChat } from "../conversations/start/route";
 import { POST as sendMessage } from "../conversations/[id]/messages/route";
 
@@ -48,7 +50,62 @@ function internal(req: Request, body: unknown) {
   });
 }
 
+async function deliver(req: Request, conversationId: string, id: string, body: string) {
+  await sendMessage(internal(req, { body, clientMessageId: id }), { params: { id: conversationId } });
+  return waitForReceipt(() => prisma.message.findFirst({
+    where: { id, conversationId, direction: "out" }, select: { deliveryStatus: true, externalKey: true },
+  }));
+}
+
+async function inspectChat(item: Recipient, userId: string) {
+  const attempt = item.attempt;
+  if (!attempt?.conversationId || !attempt.externalId || !item.permission?.source || item.hold || item.stage !== "sent") return "stopped";
+  const previous = item.sequence!.steps[item.sequence!.index - 1];
+  const chat = await prisma.conversation.findFirst({
+    where: { id: attempt.conversationId, externalId: attempt.externalId, accountId: attempt.accountId,
+      account: { userId, platform: "whatsapp" }, platform: "whatsapp", translationEnabled: false,
+      contact: { isGroup: false }, archived: false, hidden: false, status: { not: "done" } },
+    select: { account: { select: { status: true } } },
+  });
+  if (!chat) return "stopped";
+  const since = new Date(Math.floor(Date.parse(attempt.at) / 1000) * 1000);
+  const reply = await prisma.message.findFirst({
+    where: { conversationId: attempt.conversationId, direction: "in", createdAt: { gte: since } },
+    select: { id: true },
+  });
+  if (reply) return "replied";
+  const last = await prisma.message.findFirst({
+    where: { conversationId: attempt.conversationId }, orderBy: { createdAt: "desc" },
+    select: { id: true, direction: true, deliveryStatus: true, deletedAt: true, body: true, externalKey: true },
+  });
+  if (last?.direction === "in") return "replied";
+  if (!last || last.id !== (previous?.id ?? attempt.id) || last.direction !== "out" || last.deliveryStatus !== "sent"
+      || !last.externalKey || last.deletedAt || last.body !== (previous?.text ?? attempt.text)) return "stopped";
+  return chat.account?.status === "connected" ? "clear" : "offline";
+}
+
+async function processFollowUps(req: NextRequest) {
+  const { store, userId } = await workspace();
+  await runFollowUps(store, async item => {
+    if (item.sequence!.status === "sending") {
+      const status = await fetch((process.env.SYNC_CONTROL_URL || "http://localhost:4001") + "/health",
+        { cache: "no-store", signal: AbortSignal.timeout(5000) }).then(res => res.json());
+      if (!status.ok || !status.initialized || !status.connectors?.some((c: { accountId: string; state: string }) =>
+        c.accountId === item.attempt?.accountId && c.state === "ready")) return "offline";
+    }
+    return inspectChat(item, userId);
+  }, (item, id, body) => deliver(req, item.attempt!.conversationId!, id, body));
+  return response({ ok: true });
+}
+
 export async function POST(req: NextRequest) {
+  if (req.headers.get("x-outreach-tick") === "1") {
+    if (req.headers.has("origin") || req.headers.has("sec-fetch-site") ||
+        !/^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(req.headers.get("host") || "")) {
+      return response({ error: "Local worker required." }, 403);
+    }
+    return processFollowUps(req);
+  }
   if (!sameSetupOrigin(req) || !req.headers.get("content-type")?.startsWith("application/json")) {
     return response({ error: "Use the outreach page in your workspace." }, 403);
   }
@@ -63,6 +120,7 @@ export async function POST(req: NextRequest) {
     const attempt = claimed.recipients.find(r => r.phone === cmd.phone)!.attempt!;
     let delivery: "sent" | "failed" | "unconfirmed" = "failed";
     let conversationId: string | undefined;
+    let externalId: string | undefined;
     try {
       const opened = await openDirectChat(internal(req, {
         platform: "whatsapp", accountId: cmd.accountId, target: cmd.phone,
@@ -79,16 +137,12 @@ export async function POST(req: NextRequest) {
         });
         if (direct?.externalId && /@(c\.us|s\.whatsapp\.net|lid)$/.test(direct.externalId)) {
           delivery = "unconfirmed";
-          await sendMessage(internal(req, { body: attempt.text, clientMessageId: attempt.id }),
-            { params: { id: chat.conversationId } });
-          delivery = await waitForReceipt(() => prisma.message.findFirst({
-            where: { id: attempt.id, conversationId: chat.conversationId, direction: "out" },
-            select: { deliveryStatus: true, externalKey: true },
-          }));
+          externalId = direct.externalId;
+          delivery = await deliver(req, chat.conversationId, attempt.id, attempt.text);
         }
       }
     } catch { /* A lost response after dispatch stays unconfirmed. Never retry it here. */ }
-    const campaign = store.finish(cmd.phone, attempt.id, delivery, conversationId);
+    const campaign = store.finish(cmd.phone, attempt.id, delivery, conversationId, externalId);
     return response({ revision: campaign.revision, recipient: campaign.recipients.find(r => r.phone === cmd.phone) });
   } catch (error) {
     return response({ error: error instanceof OutreachError ? error.message : "Could not save the campaign. Refresh to check its status." }, 409);

@@ -3,7 +3,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { acquireWorkerLock } from "../../sync/worker-lock";
-import { canReview, matchOptIns, preview, readyFor, storeTypes, websiteKey, type Outreach, type Recipient } from "./outreach";
+import { canReview, matchOptIns, personalizedSteps, preview, readyFor, storeTypes, websiteKey, type Outreach, type Recipient, type Sequence } from "./outreach";
 
 const phone = z.string().regex(/^\+[1-9]\d{6,14}$/);
 const text = z.string().trim().max(500);
@@ -32,17 +32,28 @@ const entry = z.object({
   })).min(1).max(20),
 });
 const revision = z.number().int().nonnegative();
+const followUps = z.array(z.object({
+  days: z.number().int().min(1).max(14), text: z.string().max(4096).refine(value => !!value.trim()),
+})).max(2);
 export const change = z.discriminatedUnion("action", [
   z.object({ action: z.literal("import"), name: z.string().trim().min(1).max(70), entries: z.array(entry).min(1).max(5000) }),
   z.object({ action: z.literal("optIns"), revision, phones: z.array(phone).min(1).max(5000), source: text.min(1) }),
-  z.object({ action: z.literal("draft"), revision, draft: z.string().max(4096) }),
+  z.object({ action: z.literal("draft"), revision, draft: z.string().max(4096), followUps: followUps.optional() }),
+  z.object({ action: z.literal("stopFollowUps"), revision, phone: z.union([phone, z.literal("all")]) }),
   z.object({ action: z.literal("categories"), revision, sites: z.array(classification).min(1).max(5000) }),
   z.object({ action: z.literal("status"), revision, phone, stage: z.enum(["ready", "review", "excluded"]), source: text }),
   z.object({ action: z.literal("send"), revision, phone, accountId: text.min(1), category: category.optional(),
-    message: z.string().min(1).max(4096), confirmed: z.literal(true) }),
+    message: z.string().min(1).max(4096), followUps: followUps.optional(), confirmed: z.literal(true) }),
 ]);
 export type Change = z.infer<typeof change>;
 export class OutreachError extends Error {}
+
+function scheduleNext(sequence: Sequence, now: number) {
+  const next = sequence.steps[sequence.index];
+  sequence.status = next ? "waiting" : "complete";
+  if (next) sequence.dueAt = new Date(now + next.days * 86_400_000).toISOString();
+  else delete sequence.dueAt;
+}
 
 type Receipt = { deliveryStatus: string | null; externalKey: string | null };
 // The inbox accepts a send immediately. Wait for its existing worker to persist
@@ -111,8 +122,17 @@ export function outreachStore(userId: string, root = process.env.DATA_DIR || pro
         })) };
       }
       if (!state || state.revision !== cmd.revision) throw new OutreachError("The audience changed. Refresh before continuing.");
-      if (cmd.action === "draft") state.draft = cmd.draft;
-      else if (cmd.action === "categories") {
+      if (cmd.action === "draft") {
+        state.draft = cmd.draft;
+        if (cmd.followUps) state.followUps = cmd.followUps;
+      } else if (cmd.action === "stopFollowUps") {
+        const targets = cmd.phone === "all" ? state.recipients : [contact(state, cmd.phone)];
+        for (const r of targets) {
+          if (r.sequence?.status !== "waiting") continue;
+          r.sequence.status = "stopped";
+          delete r.sequence.dueAt;
+        }
+      } else if (cmd.action === "categories") {
         const updates = new Map<string, z.infer<typeof classification>>();
         for (const site of cmd.sites) {
           const key = websiteKey(site.url);
@@ -156,10 +176,16 @@ export function outreachStore(userId: string, root = process.env.DATA_DIR || pro
           } else delete item.permission;
           item.stage = cmd.stage;
         } else {
-          if (!readyFor(item, state.draft, cmd.category) || preview(state.draft, item, cmd.category).text !== cmd.message) {
+          if (!readyFor(item, state.draft, cmd.category, state.followUps) || preview(state.draft, item, cmd.category).text !== cmd.message) {
             throw new OutreachError("Check opt-in and the personalized message before sending.");
           }
+          const steps = personalizedSteps(state.followUps ?? [], item, cmd.category);
+          if (steps.length !== (cmd.followUps?.length ?? 0) || steps.some((step, i) =>
+            step.text !== cmd.followUps?.[i].text || step.days !== cmd.followUps[i].days)) {
+            throw new OutreachError("Review the follow-up messages and delays before sending.");
+          }
           assertUniquePerson(state, item);
+          if (steps.length) item.sequence = { steps, index: 0, status: "stopped" };
           // Claim before any network call. A lost response must never cause an automatic retry.
           item.stage = "sending";
           item.attempt = { id: "client_" + randomUUID(), at: new Date().toISOString(), accountId: cmd.accountId, text: cmd.message };
@@ -168,15 +194,56 @@ export function outreachStore(userId: string, root = process.env.DATA_DIR || pro
       return state;
     });
   }
-  function finish(number: string, id: string, stage: "sent" | "failed" | "unconfirmed", conversationId?: string) {
+  function finish(number: string, id: string, stage: "sent" | "failed" | "unconfirmed", conversationId?: string, externalId?: string) {
     return write(state => {
       if (!state) throw new OutreachError("Audience missing.");
       const item = contact(state, number);
       if (item.attempt?.id !== id || item.stage !== "sending") throw new OutreachError("Check delivery in the inbox.");
       item.stage = stage;
       item.attempt.conversationId = conversationId;
+      if (item.sequence && stage === "sent" && conversationId && externalId) {
+        item.attempt.externalId = externalId;
+        scheduleNext(item.sequence, Date.now());
+      }
       return state;
     });
   }
-  return { read, apply, finish };
+  // Only a worker with the same original attempt and pending step may reserve a send.
+  function claimStep(snapshot: Recipient, decision: "send" | "replied" | "stopped", now: number) {
+    const id = "client_" + randomUUID();
+    const updated = write(state => {
+      if (!state) throw new OutreachError("Audience missing.");
+      const item = contact(state, snapshot.phone);
+      const sequence = item.sequence;
+      if (!sequence || sequence.status !== "waiting" || sequence.index !== snapshot.sequence?.index ||
+          item.attempt?.id !== snapshot.attempt?.id || !sequence.dueAt) throw new OutreachError("Sequence changed.");
+      if (decision === "send" && (!Number.isFinite(Date.parse(sequence.dueAt)) || Date.parse(sequence.dueAt) > now)) {
+        throw new OutreachError("Follow-up is not due.");
+      }
+      if (decision !== "send") sequence.status = decision;
+      else if (item.stage !== "sent" || item.hold || !item.permission?.source || item.people.length !== 1 ||
+          !item.attempt?.externalId || !item.attempt.conversationId) sequence.status = "stopped";
+      else {
+        assertUniquePerson(state, item);
+        sequence.status = "sending";
+        sequence.steps[sequence.index].id = id;
+      }
+      delete sequence.dueAt;
+      return state;
+    });
+    return contact(updated, snapshot.phone);
+  }
+  function finishStep(number: string, id: string, result: "sent" | "failed" | "unconfirmed" | "stopped" | "replied", now: number) {
+    return write(state => {
+      if (!state) throw new OutreachError("Audience missing.");
+      const sequence = contact(state, number).sequence;
+      if (sequence?.status !== "sending" || sequence.steps[sequence.index]?.id !== id) throw new OutreachError("Sequence changed.");
+      if (result === "sent") {
+        sequence.steps[sequence.index++].sentAt = new Date(now).toISOString();
+        scheduleNext(sequence, now);
+      } else sequence.status = result;
+      return state;
+    });
+  }
+  return { read, apply, finish, claimStep, finishStep };
 }
