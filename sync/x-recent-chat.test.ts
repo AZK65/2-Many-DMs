@@ -107,7 +107,10 @@ test("recent history saves before attachments and only succeeds with verified la
 test("a recent metadata window publishes text and photo placeholders without downloading binaries", async () => {
   const adapter = new XAdapter() as any;
   let saved = 0;
-  const page = { evaluate: async () => [{ id: "native", direction: "in", text: "hello", dateHints: [new Date().toISOString()], day: "Today", timeText: "", attachments: [{ type: "image", name: "photo" }] }] };
+  const page = {
+    evaluateHandle: async () => ({ dispose: async () => {} }),
+    evaluate: async () => [{ id: "native", direction: "in", text: "hello", dateHints: [new Date().toISOString()], day: "Today", timeText: "", attachments: [{ type: "image", name: "photo" }] }],
+  };
   adapter.downloadAttachment = async () => { assert.fail("recent history must not wait for a media download"); };
   const rows = await adapter.readMessageWindow(page, { skipMedia: true, nativeTimeBudget: { remaining: 3 }, onWindow: async () => { saved++; } });
   assert.ok(saved > 0);

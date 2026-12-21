@@ -4,7 +4,10 @@ import { XMautrixAdapter } from "./x-mautrix";
 import { MautrixError } from "../x-mautrix-process";
 import type { XUnlockState } from "../../src/lib/x-unlock-state";
 
-type Unlockable = Adapter & { unlockChat(pin: string): Promise<XUnlockState> };
+type Unlockable = Adapter & {
+  unlockChat(pin: string): Promise<XUnlockState>;
+  sendRequest?: XMautrixAdapter["sendRequest"];
+};
 
 /** Only ONE connector owns X at a time. An uncertain send is never retried. */
 export class XHybridAdapter implements Adapter {
@@ -33,7 +36,7 @@ export class XHybridAdapter implements Adapter {
     try { await this.primary.start(...this.callbacks); }
     catch { await this.useBrowser(); }
   }
-  async useBrowser() {
+  async useBrowser(firstSendChat?: string) {
     if (this.switching) return this.switching;
     if (this.stopped || this.active !== this.primary || !this.callbacks) return;
     this.switching = (async () => {
@@ -41,7 +44,7 @@ export class XHybridAdapter implements Adapter {
       // Wait for process shutdown before opening the saved browser session.
       await this.primary.stop();
       if (this.stopped) return;
-      this.fallback = this.options.browserFactory?.() || new XAdapter(this.options);
+      this.fallback = this.options.browserFactory?.() || new XAdapter({ ...this.options, firstSendChat });
       this.active = this.fallback;
       this.fallback.onTyping = this.onTyping;
       await this.fallback.start(...this.callbacks!);
@@ -53,11 +56,21 @@ export class XHybridAdapter implements Adapter {
   async unlockChat(pin: string) { if (this.switching) await this.switching; return this.active.unlockChat(pin); }
   async send(chat: string, body: string, media?: OutboundMedia, mentions?: string[], reply?: string, context?: OutboundSendContext): Promise<SentMessage> {
     if (this.switching && this.active === this.primary) await this.switching;
-    // Request replies must accept the request through X's native flow first.
-    // Route before dispatch: a failed encrypted send cannot safely be replayed.
-    if (this.active === this.primary && (context?.inboxCategory === "spam" || media || mentions?.length || reply)) await this.useBrowser();
+    const request = context?.inboxCategory === "spam";
+    const requiresBrowser = media || mentions?.length || reply;
+    if (this.active === this.primary && request && !requiresBrowser && this.primary.sendRequest) {
+      // Hold ownership from acceptance through the native send receipt. A
+      // thrown error never falls through to a second delivery attempt.
+      const sent = await this.duringSend(() => this.primary.sendRequest!(chat, body));
+      if (sent !== null) return sent;
+    }
+    if (this.active === this.primary && (request || requiresBrowser)) await this.useBrowser(chat);
+    if (this.stopped) throw new Error("X is disconnected");
+    return this.duringSend(() => this.active.send(chat, body, media, mentions, reply, context));
+  }
+  private async duringSend<T>(operation: () => Promise<T>): Promise<T> {
     this.sending++;
-    try { return await this.active.send(chat, body, media, mentions, reply, context); }
+    try { return await operation(); }
     catch (error) {
       // No retry here, even for network failures. The worker keeps ambiguous
       // delivery visible so the user can inspect X before another send.

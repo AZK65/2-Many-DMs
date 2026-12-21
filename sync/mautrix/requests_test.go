@@ -2,10 +2,63 @@
 package main
 
 import (
+	"context"
 	"encoding/base64"
-	"go.mau.fi/mautrix-twitter/pkg/twittermeow/data/payload"
+	"errors"
 	"testing"
+
+	"go.mau.fi/mautrix-twitter/pkg/twittermeow"
+	"go.mau.fi/mautrix-twitter/pkg/twittermeow/crypto"
+	"go.mau.fi/mautrix-twitter/pkg/twittermeow/data/payload"
 )
+
+type acceptFixture struct {
+	accepted, refreshed string
+	failure             error
+}
+
+func (f *acceptFixture) GetCurrentUserID() string { return "100" }
+func (f *acceptFixture) AcceptConversation(_ context.Context, id string) error {
+	f.accepted = id
+	return f.failure
+}
+func (f *acceptFixture) RefreshConversationKeys(_ context.Context, id string) error {
+	f.refreshed = id
+	return nil
+}
+
+func TestPrepareRequestRejectsOtherAccountsAndGroupsBeforeAccept(t *testing.T) {
+	for _, id := range []string{"", "200:300", "100:100", "100:20/0", "100:200:300", "g100", "100-200"} {
+		f := &acceptFixture{}
+		if ok, err := prepareRequest(t.Context(), f, newKeys(), id); ok || err == nil || f.accepted != "" {
+			t.Fatalf("unsafe acceptance for %q", id)
+		}
+	}
+}
+
+func TestPrepareRequestUsesExactPeerAndRequiresEncryption(t *testing.T) {
+	ctx, keys := t.Context(), newKeys()
+	if err := keys.PutConversationKey(ctx, &crypto.ConversationKey{ConversationID: "200:100", KeyVersion: "7", Key: make([]byte, 32)}); err != nil {
+		t.Fatal(err)
+	}
+	f := &acceptFixture{}
+	if ok, err := prepareRequest(ctx, f, keys, "200:100"); !ok || err != nil || f.accepted != "200-100" || f.refreshed != "" {
+		t.Fatal("existing conversation should use direct acceptance", err)
+	}
+	if ok, err := prepareRequest(ctx, f, keys, "100:300"); ok || err != nil || f.accepted != "100-300" || f.refreshed != "100:300" {
+		t.Fatal("missing keys should select browser before dispatch", err)
+	}
+}
+
+func TestRequestAcceptanceFailureNeverProvesTrust(t *testing.T) {
+	for _, failure := range []error{twittermeow.ErrConversationDoesntExist, errors.New("HTTP 429"), context.DeadlineExceeded} {
+		f := &acceptFixture{failure: failure}
+		ok, err := prepareRequest(t.Context(), f, newKeys(), "100:200")
+		if ok || f.refreshed != "" || (err == nil) != errors.Is(failure, twittermeow.ErrConversationDoesntExist) {
+			t.Fatalf("unexpected fallback for %v, err %v", failure, err)
+		}
+	}
+}
 
 func TestRequestPageRejectsUnknownCoverage(t *testing.T) {
 	for _, body := range []string{`{}`, `{"errors":[{"message":"failed"}]}`, `{"data":{"get_message_requests_page":{"message_request_items":[]}}}`} {

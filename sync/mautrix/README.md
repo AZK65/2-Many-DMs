@@ -53,8 +53,16 @@ the private checkpoint. They hold only the affected chat's history for a paced
 retry; unrelated inbox messages continue. The connector does not fabricate their
 contents or claim that affected history is complete.
 
-Unsupported outbound attachments, mentions, replies and explicit edit/delete
-operations switch to the saved browser **before** attempting the operation.
+For a plain text reply to a one-to-one request, the connector first asks X
+to accept the request for the signed-in account. Preparation contains no
+message text. An accepted chat with encryption available uses the live
+connection for the reply and subsequent messages. Rebuild the bridge with
+`npm run x:build` and restart sync to enable this on an existing installation.
+
+Older builds, group requests, and requests requiring X's own editor use the
+saved browser. When a send starts the browser, it opens the requested chat
+first and loads the inboxes after the send attempt. Attachments, mentions,
+quoted replies and explicit edit/delete operations also use the browser.
 Only one connector runs at a time. An unconfirmed send is never replayed:
 the CRM retains its existing “delivery unknown” review flow. Browser fallback
 can still require its own Chat PIN if that saved browser is locked.

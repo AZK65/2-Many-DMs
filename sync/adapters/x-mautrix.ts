@@ -12,7 +12,7 @@ import { isXPlaceholderIdentity, xProfileAvatar } from "../x-contact-identity";
 type Job = { cursor: string; recent: boolean; retryAt?: number; attempts?: number; lastMessageAt?: number };
 type InboxResult = { cursor?: { cursor_id?: string; graph_snapshot_id?: string; pull_finished?: boolean }; maxSequence?: string; messageCursor?: { max_local_sequence_id?: string; pull_finished?: boolean } };
 type HistoryResult = { cursor: string; hasMore: boolean; count: number };
-type RequestResult = { cursor: string; hasMore: boolean; count: number; total: number; latest?: { conversation: string; timestamp: number }[] };
+type RequestResult = { cursor: string; hasMore: boolean; count: number; total: number; encryptedDirect?: number; latest?: { conversation: string; timestamp: number }[] };
 type Participant = { rest_id?: string; result?: { rest_id?: string; core?: { name?: string; screen_name?: string }; avatar?: { image_url?: string } } };
 type Conversation = { conversation_id: string; group_metadata?: { group_name?: string }; participants_results?: Participant[]; group_members_results?: Participant[]; group_admins_results?: Participant[]; group_removed_users?: Participant[] };
 function members(conversation?: Conversation): Participant[] {
@@ -85,6 +85,8 @@ export class XMautrixAdapter implements Adapter {
   private inboxRetryAt = 0;
   private historyBusy = false;
   private sendCount = 0;
+  private preparingRequests = new Map<string, Promise<boolean>>();
+  private repliedAt = new Map<string, number>();
   private stopped = false;
   private timer?: NodeJS.Timeout;
   private inboxTimer?: NodeJS.Timeout;
@@ -251,7 +253,9 @@ export class XMautrixAdapter implements Adapter {
     const message: InboundMessage = { platform: "x", chatExternalId: chat, messageExternalId: `x:${id}`,
       direction: m.message_data?.sender_id === this.userId ? "out" : "in", body: m.message_data?.text || "",
       timestamp: new Date(timestamp), timestampVerified: true, historical: event.historical === true,
-      inboxCategory: m.trusted === undefined ? saved?.inboxCategory : m.trusted === false ? "spam" : "general", isGroup, sender,
+      // A request page already in flight can arrive after our send receipt.
+      inboxCategory: timestamp <= (this.repliedAt.get(chat) || 0) ? "general"
+        : m.trusted === undefined ? saved?.inboxCategory : m.trusted === false ? "spam" : "general", isGroup, sender,
       contact: { externalKey: `x:${chat}`, name, handle, ...(!isGroup ? { avatarUrl: xProfileAvatar(peer?.avatar?.image_url) } : {}) },
       ...(info ? { media: { type: mediaType, url: null, name: info.filename, isGif: Boolean(attachment?.animated_gif) } } : {}),
       ...(m.message_data?.reply_data?.id ? { replyToExternalKey: `x:${m.message_data.reply_data.id}`, replyPreview: m.message_data.reply_data.text } : {}),
@@ -341,6 +345,8 @@ export class XMautrixAdapter implements Adapter {
           }
         }
         if (latest) {
+          if (!this.requestsCheckedAt && Number.isInteger(page.encryptedDirect))
+            console.log(`[x] ${page.encryptedDirect} encrypted direct chats in the latest ${page.count} requests`);
           this.requestsCheckedAt = Date.now();
           // Do not rewind an older scan every time the latest page is polled.
           if (!this.requestsScanAt || (!this.requestsCursor && Date.now() - this.requestsScanAt >= 15 * 60_000)) {
@@ -508,8 +514,48 @@ export class XMautrixAdapter implements Adapter {
     if (job) { this.requestedHistory.add(chat); this.scheduleHistory(); }
     else if (!this.completed.has(chat)) { this.jobs.set(chat, { cursor: "", recent: true }); this.scheduleHistory(); }
   }
+  /** Only called for an explicit text reply. null means no body was ever
+   * dispatched, so the hybrid can safely use the browser for this request. */
+  async sendRequest(chat: string, body: string): Promise<SentMessage | null> {
+    if (this.stopped || this.state !== "ready") throw new MautrixError("not_ready", "prepare");
+    if (!body.trim()) throw new MautrixError("empty_message", "prepare");
+    const conversation = xMautrixConversationId(chat);
+    if (/^g\d+$/.test(chat)) return null;
+    const [left, right] = conversation.split(":");
+    if (!/^[1-9]\d*:[1-9]\d*$/.test(conversation) || left === right || ![left, right].includes(this.userId))
+      throw new MautrixError("invalid_request_identity", "prepare");
+    if (this.requestsError === "rate_limited" && this.requestsRetryAt > Date.now())
+      throw new MautrixError("rate_limited", "prepare");
+    this.sendCount++;
+    try {
+      let preparation = this.preparingRequests.get(chat);
+      if (!preparation) {
+        preparation = this.rpc.request<{ conversation: string; ready: boolean }>("prepareRequest", { conversation }, 10_000)
+          .then(result => {
+            if (result?.conversation !== conversation || typeof result.ready !== "boolean")
+              throw new MautrixError("invalid_request_confirmation", "prepare");
+            return result.ready;
+          })
+          .catch(error => {
+            // Older bridge builds do not implement this body-free operation.
+            if (error instanceof MautrixError && error.code === "unsupported" && error.stage === "prepareRequest" && !error.uncertain)
+              return false;
+            throw new Error(`preparing message failed: ${error instanceof MautrixError ? error.code : "request unavailable"}`);
+          })
+          .finally(() => this.preparingRequests.delete(chat));
+        this.preparingRequests.set(chat, preparation);
+      }
+      if (!await preparation) return null;
+      if (this.stopped || this.state !== "ready") throw new MautrixError("not_ready", "prepare");
+      const sent = await this.send(chat, body);
+      this.repliedAt.set(chat, Date.parse(sent.timestamp));
+      const saved = this.savedContacts.get(chat);
+      if (saved) saved.inboxCategory = "general";
+      return sent;
+    } finally { this.sendCount--; this.scheduleHistory(); }
+  }
   async send(chat: string, body: string, media?: OutboundMedia, mentions?: string[], reply?: string, context?: OutboundSendContext): Promise<SentMessage> {
-    // The hybrid uses the browser's accept-and-send flow for message requests.
+    // Pending requests must go through sendRequest before a body can be sent.
     if (context?.inboxCategory === "spam" || media || mentions?.length || reply) throw new MautrixError("unsupported", "prepare");
     if (this.state !== "ready") throw new MautrixError("not_ready", "prepare");
     this.sendCount++;

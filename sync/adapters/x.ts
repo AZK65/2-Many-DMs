@@ -156,6 +156,8 @@ export class XAdapter implements Adapter {
   private reconnectTimer?: ReturnType<typeof setTimeout>;
   private reconnecting = false;
   private connectPromise?: Promise<void>;
+  private firstSendChat?: string;
+  private resumeInbox?: () => void;
   private lifecycleVersion = 0;
   private cooldownParkPromise?: Promise<void>;
   private stopping = false;
@@ -236,7 +238,8 @@ export class XAdapter implements Adapter {
   private nativeTimeRetryAt = new Map<string, number>();
 
   // Per-account ready: pass the account's proxy. Falls back to global PROXY_URL.
-  constructor(opts: { proxyUrl?: string; accountId?: string; session?: { authToken: string; ct0: string; passcode?: string } } = {}) {
+  constructor(opts: { firstSendChat?: string; proxyUrl?: string; accountId?: string; session?: { authToken: string; ct0: string; passcode?: string } } = {}) {
+    this.firstSendChat = opts.firstSendChat;
     this.proxyUrl = opts.proxyUrl;
     this.accountId = opts.accountId;
     this.avatarSources = new XAvatarSources(opts.accountId ? path.join(process.env.DATA_DIR || process.cwd(),
@@ -306,6 +309,15 @@ export class XAdapter implements Adapter {
     this.stopping = false;
     this.onMessage = onMessage;
     this.loadRepairState();
+    const history = this.prepareSavedHistory();
+    if (!this.firstSendChat) await history;
+    await this.connect().catch((error) => {
+      console.error("[x] initial connection failed:", error);
+      this.scheduleReconnect();
+    });
+  }
+
+  private async prepareSavedHistory(): Promise<void> {
     if (this.accountId) {
       try {
         const report = await reconcileXAccountPreviews(prisma, this.accountId, xSnapshotProofs(this.repairedPreviews, this.lastRepairAt));
@@ -317,10 +329,6 @@ export class XAdapter implements Adapter {
         console.warn("[x] media preview repair seed deferred; existing messages preserved:", error);
       });
     }
-    await this.connect().catch((error) => {
-      console.error("[x] initial connection failed:", error);
-      this.scheduleReconnect();
-    });
   }
 
   private async enqueueUnresolvedMediaRepairs(): Promise<void> {
@@ -845,35 +853,6 @@ export class XAdapter implements Adapter {
       this.scheduleReconnect();
     });
 
-    let inboxLoaded = false;
-    if (Date.now() >= this.inboxRetryAt) {
-      try {
-        this.lastInboxNavigationAt = Date.now();
-        await this.page.goto("https://x.com/i/chat", {
-          waitUntil: "domcontentloaded",
-        });
-        await delay(5000);
-        inboxLoaded = true;
-      } catch (error) {
-        if (!isCurrent()) return;
-        // A 429 handler may have deliberately parked this route while goto
-        // was in flight. Preserve its server deadline instead of overwriting
-        // it with the shorter generic network retry.
-        this.deferInboxRetry(/net::ERR_|EAI_AGAIN|ENOTFOUND|EHOSTUNREACH|ENETUNREACH/.test(String(error)) ? "network" : "page_load");
-        console.error("[x] inbox navigation failed; waiting before retry:", error);
-      }
-    }
-
-    if (!isCurrent()) return;
-    inboxLoaded = inboxLoaded && Date.now() >= this.inboxRetryAt;
-
-    const url = this.page.url();
-    if (inboxLoaded && (url.includes("/login") || url.includes("/i/flow"))) {
-      this.state = "disconnected";
-      this.detail = "X session expired — sign in again from Connections";
-      console.error("[x] session invalid/expired — refresh X_AUTH_TOKEN/X_CT0.");
-      return;
-    }
     this.chatPage = await this.browser.newPage();
     await this.configurePage(this.chatPage);
     if (!isCurrent()) return;
@@ -911,6 +890,66 @@ export class XAdapter implements Adapter {
       console.error("[x] requests page error:", err.message);
       this.scheduleReconnect();
     });
+    await this.startChatPages(isCurrent);
+  }
+
+  private async startChatPages(isCurrent: () => boolean): Promise<void> {
+    // On a send-triggered handoff, load just the exact chat. Defer both inbox
+    // navigations, their pacing delays and the initial scan until Send settles.
+    const firstChat = this.firstSendChat;
+    this.firstSendChat = undefined;
+    this.resumeInbox = undefined;
+    if (firstChat && this.sendPage && Date.now() >= this.inboxRetryAt) {
+      try {
+        await this.openGeneralConversation(this.sendPage, firstChat);
+      } catch (error) {
+        if (!isCurrent() || this.unlockStatus?.state === "required" || this.unlockStatus?.state === "login-required") return;
+        throw error;
+      }
+      if (!isCurrent()) return;
+      this.state = "ready";
+      this.resumeInbox = () => {
+        if (!isCurrent() || this.state !== "ready") return;
+        void this.loadInboxes(isCurrent).catch(() => {
+          if (isCurrent()) this.scheduleReconnect();
+        });
+      };
+      return;
+    }
+    await this.loadInboxes(isCurrent);
+  }
+
+  private async loadInboxes(isCurrent: () => boolean): Promise<void> {
+    if (!this.page || !this.requestPage || !isCurrent()) return;
+    let inboxLoaded = false;
+    if (Date.now() >= this.inboxRetryAt) {
+      try {
+        this.lastInboxNavigationAt = Date.now();
+        await this.page.goto("https://x.com/i/chat", {
+          waitUntil: "domcontentloaded",
+        });
+        await delay(5000);
+        inboxLoaded = true;
+      } catch (error) {
+        if (!isCurrent()) return;
+        // A 429 handler may have deliberately parked this route while goto
+        // was in flight. Preserve its server deadline instead of overwriting
+        // it with the shorter generic network retry.
+        this.deferInboxRetry(/net::ERR_|EAI_AGAIN|ENOTFOUND|EHOSTUNREACH|ENETUNREACH/.test(String(error)) ? "network" : "page_load");
+        console.error("[x] inbox navigation failed; waiting before retry:", error);
+      }
+    }
+
+    if (!isCurrent()) return;
+    inboxLoaded = inboxLoaded && Date.now() >= this.inboxRetryAt;
+
+    const url = this.page.url();
+    if (inboxLoaded && (url.includes("/login") || url.includes("/i/flow"))) {
+      this.state = "disconnected";
+      this.detail = "X session expired — sign in again from Connections";
+      console.error("[x] session invalid/expired — refresh X_AUTH_TOKEN/X_CT0.");
+      return;
+    }
     // Create every owned page before parking for user input, so submitting a
     // passcode can resume this browser without launching another connection.
     if (inboxLoaded && !(await this.unlockBackgroundPage(this.page, "inbox"))) return;
@@ -948,7 +987,7 @@ export class XAdapter implements Adapter {
       );
     }
     if (!isCurrent() || this.state !== "ready") return;
-    if (Date.now() >= this.inboxRetryAt) await this.page?.bringToFront().catch(() => null);
+    if (!this.outboundPending && Date.now() >= this.inboxRetryAt) await this.page?.bringToFront().catch(() => null);
 
     // Single poll loop — clear any previous one first so reconnects don't stack.
     if (this.timer) clearInterval(this.timer);
@@ -2552,6 +2591,9 @@ export class XAdapter implements Adapter {
             await this.cooldownParkPromise;
             await this.parkForCooldown();
           } else this.scheduleSendPagePark();
+          const resume = this.resumeInbox;
+          this.resumeInbox = undefined;
+          resume?.();
         }
       });
     this.outboundQueue = operation.then(
@@ -2792,6 +2834,7 @@ export class XAdapter implements Adapter {
 
   async stop(): Promise<void> {
     this.stopping = true;
+    this.resumeInbox = undefined;
     this.recentRefresh.stop();
     this.unlockedPasscode = undefined;
     this.unlockStatus = undefined;

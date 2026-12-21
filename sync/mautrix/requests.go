@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -17,6 +18,47 @@ import (
 	"go.mau.fi/mautrix-twitter/pkg/twittermeow/data/response"
 	"go.mau.fi/mautrix-twitter/pkg/twittermeow/data/types"
 )
+
+var directRequestID = regexp.MustCompile(`^[1-9][0-9]*:[1-9][0-9]*$`)
+
+type requestAcceptor interface {
+	GetCurrentUserID() string
+	AcceptConversation(context.Context, string) error
+	RefreshConversationKeys(context.Context, string) error
+}
+
+// This RPC never takes a message body or dispatches a DM. The parent can
+// choose the native browser before sending if this chat needs X's own UI.
+func prepareRequest(ctx context.Context, client requestAcceptor, keys *memoryKeys, conversation string) (bool, error) {
+	left, right, _ := strings.Cut(conversation, ":")
+	self := client.GetCurrentUserID()
+	if !directRequestID.MatchString(conversation) || left == right || (self != left && self != right) {
+		return false, errors.New("invalid direct request identity")
+	}
+	// The upstream accept operation takes a REST ID. Encrypted sends and
+	// key refreshes continue to use the original XChat conversation ID.
+	err := client.AcceptConversation(ctx, left+"-"+right)
+	if errors.Is(err, twittermeow.ErrConversationDoesntExist) {
+		// X also returns 279 when another device has already accepted.
+		// Let the browser check the actual prompt instead of guessing.
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	// The normal send RPC always refreshes keys. Only probe here if the
+	// request feed didn't already supply one. Never downgrade encryption.
+	if _, err = keys.GetLatestConversationKey(ctx, conversation); err != nil {
+		if err = client.RefreshConversationKeys(ctx, conversation); err != nil {
+			if errors.Is(err, response.ErrConversationDataMissing) {
+				return false, nil
+			}
+			return false, err
+		}
+	}
+	key, err := keys.GetLatestConversationKey(ctx, conversation)
+	return err == nil && key != nil && len(key.Key) == 32 && key.KeyVersion != "", nil
+}
 
 type requestCursor struct {
 	Typename   string `json:"__typename,omitempty"`
@@ -159,6 +201,7 @@ func (b *bridge) requestInbox(ctx context.Context, r request) (any, error) {
 	processor := b.client.GetXChatProcessor()
 	historyCtx := context.WithValue(ctx, historicalKey{}, r.Historical)
 	latest := []map[string]any{}
+	encryptedDirect := 0
 	for i, item := range page.Items {
 		var timestamp int64
 		for _, evt := range decoded[i] {
@@ -201,11 +244,16 @@ func (b *bridge) requestInbox(ctx context.Context, r request) (any, error) {
 				}
 			}
 		}
+		if directRequestID.MatchString(item.Conversation) {
+			if _, e := b.keys.GetLatestConversationKey(ctx, item.Conversation); e == nil {
+				encryptedDirect++
+			}
+		}
 	}
 	next := ""
 	if page.Cursor.ID != "" {
 		raw, _ := json.Marshal(requestCursor{ID: page.Cursor.ID, Descending: page.Cursor.Descending})
 		next = string(raw)
 	}
-	return map[string]any{"cursor": next, "hasMore": next != "", "count": len(page.Items), "total": page.Total, "latest": latest}, nil
+	return map[string]any{"cursor": next, "hasMore": next != "", "count": len(page.Items), "total": page.Total, "latest": latest, "encryptedDirect": encryptedDirect}, nil
 }

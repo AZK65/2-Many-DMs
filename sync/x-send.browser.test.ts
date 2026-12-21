@@ -177,6 +177,32 @@ test("a delayed Accept replaces the loading composer on both Requests and stale 
   } finally { await browser.close(); }
 });
 
+test("a cold browser handoff sends the requested reply before starting either inbox scan", async () => {
+  const browser = await puppeteer.launch({ channel: "chrome", headless: true });
+  const adapter = new XAdapter({ firstSendChat: "111-222" }) as any;
+  try {
+    const page = await requestFixture(browser);
+    const order: string[] = [];
+    Object.assign(adapter, { browser, page, chatPage: page, requestPage: page, sendPage: page,
+      loadInboxes: async () => { order.push("scan"); },
+      scheduleSendPagePark: () => {},
+    });
+    await adapter.startChatPages(() => true);
+    assert.equal(adapter.getStatus().state, "ready");
+    assert.equal(order.length, 0);
+    const send = adapter.sendFromOpenConversation.bind(adapter);
+    adapter.sendFromOpenConversation = async (...args: any[]) => {
+      const receipt = await send(...args);
+      order.push("receipt");
+      return receipt;
+    };
+    const receipt = await adapter.send("111-222", "Synthetic reply", undefined, undefined, undefined, { inboxCategory: "spam" });
+    assert.match(receipt.messageExternalId, /^x:/);
+    assert.deepEqual(order, ["receipt", "scan"]);
+    assert.equal(await page.evaluate(() => Reflect.get(window, "sends")), 1);
+  } finally { await browser.close(); }
+});
+
 test("reading a request on the regular route never accepts it, and a different destination cannot be accepted", async () => {
   const browser = await puppeteer.launch({ channel: "chrome", headless: true });
   try {

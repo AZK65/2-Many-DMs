@@ -382,6 +382,16 @@ func (b *bridge) handle(r request) {
 			return
 		}
 		result, err = b.requestInbox(ctx, r)
+	case "prepareRequest":
+		if !b.ready.Load() || r.Text != "" || r.MessageID != "" {
+			b.fail(r.ID, "not_ready", r.Method, false)
+			return
+		}
+		prepareCtx, done := context.WithTimeout(ctx, 8*time.Second)
+		defer done()
+		var ready bool
+		ready, err = prepareRequest(prepareCtx, b.client, b.keys, r.Conversation)
+		result = map[string]any{"conversation": r.Conversation, "ready": ready}
 	case "inbox":
 		if !b.ready.Load() {
 			b.fail(r.ID, "not_ready", r.Method, false)

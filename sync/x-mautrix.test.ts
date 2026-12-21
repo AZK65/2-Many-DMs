@@ -72,7 +72,7 @@ test("a rejected PIN never starts inbox history or confirms a live connection", 
   assert.equal(adapter.getStatus().state, "disconnected");
 });
 
-async function fixture(t: any, custom?: (method: string, args: any) => Promise<any>, requests?: (args: any) => Promise<any>) {
+async function fixture(t: any, custom?: (method: string, args: any) => Promise<any>, requests?: (args: any) => Promise<any>, browserFactory?: () => ReturnType<typeof fakeConnector>) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "mautrix-test-"));
   const checkpoint = path.join(directory, "checkpoint.json");
   const messages: InboundMessage[] = [];
@@ -88,11 +88,13 @@ async function fixture(t: any, custom?: (method: string, args: any) => Promise<a
     throw new Error(`Unexpected ${method}`);
   }, stop: async () => {} };
   const adapter = new XMautrixAdapter({ accountId: "fixture", session: { authToken: "synthetic", ct0: "synthetic" }, checkpoint, rpcFactory: event => { emit = event; return rpc; } });
-  t.after(async () => { await adapter.stop(); fs.rmSync(directory, { recursive: true, force: true }); });
-  await adapter.start(async m => { messages.push(m); });
-  await adapter.unlockChat("0000");
+  const hybrid = new XHybridAdapter({ accountId: "fixture", primary: adapter,
+    browserFactory: browserFactory || (() => assert.fail("unexpected browser fallback")) });
+  t.after(async () => { await hybrid.stop(); fs.rmSync(directory, { recursive: true, force: true }); });
+  await hybrid.start(async m => { messages.push(m); });
+  await hybrid.unlockChat("0000");
   await emit({ event: "conversation", conversation: { conversation_id: "100:200", participants_results: [{ rest_id: "200", result: { core: { name: "Test Person", screen_name: "test" } } }] } });
-  return { adapter, emit, calls, messages, checkpoint };
+  return { adapter, hybrid, emit, calls, messages, checkpoint };
 }
 
 test("group membership and typing arrive separately from X messages", async t => {
@@ -355,7 +357,7 @@ function fakeConnector(overrides: any = {}) {
   return { platform: "x" as const, start: async () => {}, stop: async () => {}, send: async () => ({ messageExternalId: "x:confirmed", timestamp: new Date().toISOString() }), unlockChat: async () => ({ state: "unlocked" as const, updatedAt: Date.now() }), getStatus: () => ({ platform: "x" as const, state: "ready" as const }), ...overrides };
 }
 
-test("request replies use browser acceptance before any primary send", async t => {
+test("a legacy connector without request support uses browser acceptance before any primary send", async t => {
   const order: string[] = [];
   const context = { inboxCategory: "spam" as const };
   const receipt = { messageExternalId: "x:accepted-request", timestamp: "2026-12-01T12:00:00.000Z" };
@@ -374,6 +376,78 @@ test("request replies use browser acceptance before any primary send", async t =
   await adapter.start(async () => {});
   assert.deepEqual(await adapter.send("100-200", "Request reply", undefined, undefined, undefined, context), receipt);
   assert.deepEqual(order, ["primary stopped", "browser started", "browser request send"]);
+});
+
+const pendingRequest = { inboxCategory: "spam" as const };
+const sendRequest = (adapter: XHybridAdapter, body: string) =>
+  adapter.send("100-200", body, undefined, undefined, undefined, pendingRequest);
+
+test("direct reply accepts once and sends on the live connection while older history is blocked", async t => {
+  const history = deferred<any>();
+  const accept = deferred<any>();
+  const f = await fixture(t, async (method, args) => {
+    if (method === "history") return history.promise;
+    if (method === "prepareRequest") return accept.promise;
+    if (method === "send") return { messageId: args.messageId, timestamp: "1790000001000" };
+    assert.fail(method);
+  });
+  const { hybrid } = f;
+  const restoring = f.adapter.restoreNext();
+  const first = sendRequest(hybrid, "First");
+  const second = sendRequest(hybrid, "Second");
+  assert.deepEqual(f.calls.filter(c => c.method === "prepareRequest").map(c => c.args), [{ conversation: "100:200" }]);
+  assert.equal(f.calls.some(c => c.method === "send"), false);
+  accept.resolve({ conversation: "100:200", ready: true });
+  const receipts = await Promise.all([first, second]);
+  assert.notEqual(receipts[0].messageExternalId, receipts[1].messageExternalId);
+  assert.equal(hybrid.getStatus().state, "ready");
+  assert.ok((await hybrid.send("100-200", "Next")).messageExternalId);
+  assert.deepEqual(f.calls.filter(c => c.method === "send").map(c => c.args.text), ["First", "Second", "Next"]);
+  await f.emit({ event: "message", nativeId: "stale", historical: true,
+    message: { conversation_id: "100:200", time: "1790000000000", trusted: false, message_data: { sender_id: "200", text: "Request" } } });
+  assert.equal(f.messages.at(-1)?.inboxCategory, "general");
+  history.resolve({ cursor: "400", count: 1, hasMore: false });
+  await restoring;
+});
+
+test("invalid identity, cooldown or uncertain acceptance never dispatch a body", async t => {
+  for (const code of ["mismatch", "rate_limited", "timeout"]) {
+    const f = await fixture(t, async method => {
+      if (code === "mismatch") return { conversation: "100:999", ready: true };
+      throw new MautrixError(code, method);
+    });
+    const { hybrid } = f;
+    await assert.rejects(f.adapter.sendRequest("300-400", "Wrong user"), /invalid request identity/);
+    await assert.rejects(sendRequest(hybrid, "Request"), /preparing message failed/);
+    assert.equal(f.calls.filter(c => c.method === "prepareRequest").length, 1);
+    assert.equal(f.calls.filter(c => c.method === "send").length, 0);
+  }
+});
+
+test("only explicit pre-send fallback hands request text to the browser", async t => {
+  for (const legacy of [true, false]) {
+    let sends = 0;
+    const { hybrid, calls } = await fixture(t, async method => {
+      assert.equal(method, "prepareRequest");
+      if (legacy) throw new MautrixError("unsupported", method);
+      return { conversation: "100:200", ready: false };
+    }, undefined, () => fakeConnector({ send: async () => { sends++; return { messageExternalId: "x:browser" }; } }));
+    assert.equal((await sendRequest(hybrid, "Request")).messageExternalId, "x:browser");
+    assert.equal(sends, 1);
+    assert.equal(calls.some(c => c.method === "send"), false);
+  }
+});
+
+test("missing request receipt never causes an automatic browser resend", async t => {
+  let browserSends = 0;
+  const f = await fixture(t, async method => method === "prepareRequest" ? { conversation: "100:200", ready: true } : {},
+    undefined, () => fakeConnector({ send: async () => { browserSends++; } }));
+  const { hybrid } = f;
+  await assert.rejects(sendRequest(hybrid, "Only once"), /waiting for X acceptance failed/);
+  await hybrid.useBrowser();
+  assert.equal(f.calls.filter(c => c.method === "send").length, 1);
+  assert.equal(browserSends, 0);
+  await hybrid.stop();
 });
 
 test("accepted chats keep the primary connector and request setup failures do not send", async t => {
