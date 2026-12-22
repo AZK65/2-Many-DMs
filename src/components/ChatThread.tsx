@@ -1070,6 +1070,7 @@ export function ChatThread({
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const nearBottomRef = useRef(true);
+  const pinnedBottomRef = useRef<number | null>(null);
   const loadedConversationIdRef = useRef<string | null>(
     initialCachedThread ? conversation.id : null,
   );
@@ -1286,7 +1287,11 @@ export function ChatThread({
     const scrollToLatest = () => {
       const element = scrollRef.current;
       if (!element) return;
+      // While following the latest message, let our resize observer own
+      // the bottom edge. Native anchoring can pin a media preview instead.
+      element.style.overflowAnchor = "none";
       element.scrollTop = element.scrollHeight;
+      pinnedBottomRef.current = element.scrollTop;
       nearBottomRef.current = true;
       setShowScrollToLatest(false);
     };
@@ -1302,19 +1307,24 @@ export function ChatThread({
     };
   }, [conversation.id, focusMessageId, loading, visibleMessages.length]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (focusMessageId || typeof ResizeObserver === "undefined") return;
     const content = messageContentRef.current;
-    if (!content) return;
+    const element = scrollRef.current;
+    if (!content || !element) return;
 
     const observer = new ResizeObserver(() => {
-      if (!nearBottomRef.current) return;
-      const element = scrollRef.current;
-      if (!element) return;
+      if (!nearBottomRef.current || activeFocusMessageIdRef.current) return;
       element.scrollTop = element.scrollHeight;
+      pinnedBottomRef.current = element.scrollTop;
     });
     observer.observe(content);
-    return () => observer.disconnect();
+    observer.observe(element);
+    return () => {
+      observer.disconnect();
+      element.style.overflowAnchor = "";
+      pinnedBottomRef.current = null;
+    };
   }, [conversation.id, focusMessageId]);
 
   useEffect(() => setShowFullContext(false), [conversation.id]);
@@ -3301,9 +3311,15 @@ export function ChatThread({
         aria-label="Messages"
         onScroll={(e) => {
           const el = e.currentTarget;
-          const distanceFromLatest =
-            el.scrollHeight - el.scrollTop - el.clientHeight;
+          // Scroll can fire before ResizeObserver after media loads or the
+          // composer grows. Measure movement from the previous bottom too,
+          // so a layout change alone doesn't strand the typing bubble below view.
+          const bottom = el.scrollHeight - el.clientHeight;
+          const previous = pinnedBottomRef.current;
+          const distanceFromLatest = Math.min(bottom, previous ?? bottom) - el.scrollTop;
           nearBottomRef.current = distanceFromLatest < 120;
+          pinnedBottomRef.current = nearBottomRef.current ? bottom : null;
+          el.style.overflowAnchor = nearBottomRef.current ? "none" : "";
           setShowScrollToLatest(distanceFromLatest > 240);
         }}
         className="thread-surface scroll-thin h-full overflow-x-hidden overflow-y-auto px-4 py-6 sm:px-6"
