@@ -11,6 +11,23 @@ import { categoryCounts, deliveryView, domain, eventCounts, eventsFor, matchesSt
 const entry = pastedEntries("Alex Sample\t+1 (202) 555-0100\talex@example.org\texample.org\t12,345\tMarch 2026\tSample")[0];
 const other = { ...entry, phone: "+12025550101" };
 const audience = { action: "import", name: "Spring", entries: [entry, other] };
+test("reply filters include one-off and completed sends without hiding delivery status", () => {
+  const attempt = { id: "first", at: new Date().toISOString(), accountId: "sender", text: "Hello", conversationId: "thread" };
+  const item = { ...entry, attempt, stage: "sent" as const };
+  const replies = { first: { at: new Date().toISOString(), preview: "Hi" } };
+  assert.ok(matchesStatus(item, ["replied"], replies));
+  assert.ok(matchesStatus(item, ["sent"], replies));
+  assert.ok(!matchesStatus(item, ["replied"]));
+  assert.ok(!matchesStatus({ ...item, attempt: { ...attempt, id: "second" } }, ["replied"], replies));
+  assert.ok(!matchesStatus({ ...item, stage: "failed" }, ["replied"], replies));
+  for (const status of ["waiting", "complete", "stopped", "replied"] as const) {
+    const row = { ...item, sequence: { status, index: 0, steps: [] } };
+    assert.ok(matchesStatus(row, ["replied"], replies));
+    assert.ok(!matchesStatus(row, ["waiting"], replies));
+    assert.equal(matchesStatus(row, ["replied"]), status === "replied");
+  }
+});
+
 test("waits for a final message receipt and stops on failed or uncertain delivery", async () => {
   const receipts = [
     { deliveryStatus: "pending", externalKey: null },

@@ -1,4 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
+import { Prisma } from "@prisma/client";
+import { getCurrentUser } from "@/lib/currentUser";
 import { prisma, prismaReady } from "@/lib/db";
 import {
   MEDIA_LABEL,
@@ -22,7 +24,7 @@ type LatestMessageRow = {
   externalKey: string | null;
 };
 
-async function latestMessageMap(): Promise<Map<string, LatestMessageRow>> {
+async function latestMessageMap(directId: string | null = null): Promise<Map<string, LatestMessageRow>> {
   const rows = await prisma.$queryRaw<LatestMessageRow[]>`
     SELECT
       c."id" AS "conversationId",
@@ -44,6 +46,7 @@ async function latestMessageMap(): Promise<Map<string, LatestMessageRow>> {
       ORDER BY m2."createdAt" DESC
       LIMIT 1
     )
+    ${directId === null ? Prisma.empty : Prisma.sql`WHERE c.id = ${directId}`}
   `;
   return new Map(rows.map((row) => [row.conversationId, row]));
 }
@@ -129,8 +132,15 @@ export async function GET(req: NextRequest) {
     return jsonResponse(req, data);
   }
 
+  // An embedded direct chat needs one account-scoped thread, not the whole inbox.
+  const directId = req.nextUrl.searchParams.get("direct");
+  const direct = directId === null ? undefined : {
+    id: directId, accountId: req.nextUrl.searchParams.get("account") ?? "",
+    account: { userId: (await getCurrentUser()).id }, contact: { isGroup: false },
+  };
   const [conversations, latestByConversation, groups] = await Promise.all([
     prisma.conversation.findMany({
+      where: direct,
       orderBy: { lastMessageAt: "desc" },
       include: {
         contact: { include: { tags: { include: { tag: true } } } },
@@ -138,8 +148,8 @@ export async function GET(req: NextRequest) {
         account: { select: { id: true, label: true, driver: true, status: true } },
       },
     }),
-    latestMessageMap(),
-    groupPreviewMap(),
+    latestMessageMap(directId),
+    direct ? null : groupPreviewMap(),
   ]);
 
   const data: ConversationDTO[] = conversations.map((c) => {
@@ -185,7 +195,7 @@ export async function GET(req: NextRequest) {
           }
         : null,
       isGroup: c.contact.isGroup,
-      groupPreview: c.contact.isGroup ? groups.get(c.id) ?? { count: 0, members: [] } : null,
+      groupPreview: c.contact.isGroup ? groups?.get(c.id) ?? { count: 0, members: [] } : null,
       topicOf: /__t\d+$/.test(c.externalId ?? "")
         ? (c.externalId as string).replace(/__t\d+$/, "")
         : null,

@@ -1,18 +1,25 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import dynamic from "next/dynamic";
 import { motion } from "motion/react";
+import { watchInboxChanges } from "@/lib/live-inbox";
+import { listTime } from "@/lib/time";
 import {
-  canReview, categoryCounts, deliveryView, domain, eventCounts, eventsFor, matchesStatus, merchantSearch, pastedEntries, readAudience,
+  canReview, categoryCounts, deliveryView, domain, eventCounts, eventsFor, hasReplied, matchesStatus, merchantSearch, pastedEntries, readAudience,
   sequenceLabels, siteCategory, siteDescription, siteLabel, stageNames, statusFilters, storeTypes, toggleCategory, topSite, writeAudience,
-  type Person, type Recipient, type Site, type Snapshot, type Stage, type StatusFilter, type StoreType,
+  type OutreachReplies, type Person, type Recipient, type Site, type Snapshot, type Stage, type StatusFilter, type StoreType,
 } from "@/lib/outreach";
-import { ArrowLeftIcon, FunnelIcon, GlobeIcon, MailIcon, PencilIcon, SearchIcon, SortIcon } from "./icons";
+import { ArrowLeftIcon, ExternalLinkIcon, FunnelIcon, GlobeIcon, MailIcon, PencilIcon, ReplyIcon, SearchIcon, SortIcon } from "./icons";
 import { CopyValue, OutreachSite, WebsiteContext } from "./OutreachSite";
 import { WorkspaceHeader } from "./WorkspaceHeader";
 import { PlatformLogo } from "./PlatformLogo";
 import { MenuDetails } from "./MenuDetails";
 import { OutreachComposer } from "./OutreachComposer";
+
+const OutreachThread = dynamic(() => import("./OutreachThread"), {
+  loading: () => <p className="p-6 text-sm" role="status">Loading chat…</p>,
+});
 
 const field = "min-w-0 rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm outline-none focus:border-accent focus:ring-2 focus:ring-accent/25 dark:border-neutral-700 dark:bg-neutral-900";
 const button = "inline-flex items-center justify-center gap-2 rounded-lg border border-slate-200 px-3 py-2 text-sm font-medium transition hover:bg-slate-100 active:scale-[.98] disabled:cursor-not-allowed disabled:opacity-50 dark:border-neutral-700 dark:hover:bg-neutral-800";
@@ -141,7 +148,6 @@ function Details({ item, busy, update, setCategory, category, stop }: {
       <h3 className="font-semibold">Message · {new Date(item.attempt.at).toLocaleDateString()}</h3>
       <p className="whitespace-pre-wrap break-words">{item.attempt.text}</p>
       {item.stage !== "sent" && item.stage !== "sending" && <p className={muted}>Check delivery manually before contacting this number again.</p>}
-      {item.attempt.conversationId && <a className="inline-block underline" href={`/?conversation=${encodeURIComponent(item.attempt.conversationId)}`}>Open conversation</a>}
     </div>}
     {canReview(item) && <div className="mt-5 space-y-3 text-sm">
       <h3 className="font-semibold">WhatsApp marketing</h3>
@@ -214,6 +220,33 @@ function FilterChoices({ title, choices, selected, toggle, reset, focusFirst }: 
   </fieldset>;
 }
 
+function useOutreachReplies(sentCount: number) {
+  const [replies, setReplies] = useState<OutreachReplies>({});
+  const [state, setState] = useState<"loading" | "ready" | "error">("loading");
+  useEffect(() => {
+    if (!sentCount) return;
+    const controller = new AbortController();
+    let latest = 0;
+    async function refresh() {
+      const request = ++latest;
+      try {
+        const res = await fetch("/api/outreach?replies=1", { cache: "no-store", signal: controller.signal });
+        if (!res.ok) throw new Error();
+        const next: OutreachReplies = await res.json();
+        if (controller.signal.aborted || latest !== request) return;
+        setReplies(prev => JSON.stringify(prev) === JSON.stringify(next) ? prev : next);
+        setState("ready");
+      } catch {
+        if (!controller.signal.aborted && latest === request) setState("error");
+      }
+    }
+    void refresh();
+    const stop = watchInboxChanges(refresh, 5000);
+    return () => { controller.abort(); stop(); };
+  }, [sentCount]);
+  return { replies, state: sentCount ? state : "ready" };
+}
+
 export function OutreachWorkspace() {
   const [snapshot, setSnapshot] = useState<Snapshot>();
   const [error, setError] = useState("");
@@ -222,11 +255,15 @@ export function OutreachWorkspace() {
   const [audience, setAudience] = useState(() => readAudience(new URLSearchParams()));
   const { categories: selectedCategories, statuses, traffic, events } = audience;
   const [running, setRunning] = useState(false);
-  const [sort, setSort] = useState<"name" | "traffic">("name");
+  const [sort, setSort] = useState<"name" | "traffic">();
+  const repliesOnly = statuses.length === 1 && statuses[0] === "replied";
+  const newestFirst = repliesOnly && !sort;
   const [phone, setPhone] = useState("");
+  const [openThread, setOpenThread] = useState("");
   const [compose, setCompose] = useState(false);
   const [mobileProfile, setMobileProfile] = useState(false);
   const back = useRef<HTMLButtonElement>(null);
+  const conversationTab = useRef<HTMLButtonElement>(null);
   const selected = useRef<HTMLButtonElement>(null);
 
   async function save(command?: unknown) {
@@ -259,6 +296,8 @@ export function OutreachWorkspace() {
   const campaign = useMemo(() => raw && pending
     ? { ...raw, recipients: raw.recipients.map(item => deliveryView(item, now)) } : raw, [raw, pending, now]);
   const waiting = campaign?.recipients.filter(r => r.sequence?.status === "waiting").length ?? 0;
+  const sentCount = campaign?.recipients.filter(r => r.stage === "sent").length ?? 0;
+  const { replies, state: replyState } = useOutreachReplies(sentCount);
   useEffect(() => {
     if (busy || (compose && !running) || !campaign) return;
     const revision = campaign.revision;
@@ -298,35 +337,46 @@ export function OutreachWorkspace() {
     if (quickFilter) setSearch("");
     changeAudience({ categories: values });
   }
-  const audienceLabel = [
-    ...category, ...events, ...statuses.map(status => statusFilters[status]), ...(traffic ? ["Has traffic estimate"] : []),
-  ].join(", ");
-  const filtered = useMemo(() => {
+  const audienceFields = [...category, ...events, ...(traffic ? ["Has traffic estimate"] : [])];
+  const audienceLabel = [...audienceFields, ...statuses.map(status => statusFilters[status])].join(", ");
+  const summaryLabel = repliesOnly ? audienceFields.join(", ") : audienceLabel;
+  const audienceRows = useMemo(() => {
     const query = quickFilter ? "" : search.trim().toLowerCase();
     const digits = /^[+\d .()-]+$/.test(query) ? query.replace(/\D/g, "") : "";
     return (campaign?.recipients || []).filter(r =>
-      matchesStatus(r, statuses)
-      && (!events.length || eventsFor(r).some(event => events.includes(event)))
+      (!events.length || eventsFor(r).some(event => events.includes(event)))
       && (!traffic || visits(r, category) >= 0) &&
       (!category.length || r.people.some(p => topSite(p, category))) &&
       (!query || (digits && r.phone.includes(digits)) || r.people.some(p =>
         [p.name, p.company, ...p.emails, ...(p.events ?? []), ...p.sites.flatMap(s => [s.url, siteLabel(s)])].join(" ").toLowerCase().includes(query)))
-    ).sort((a, b) => (sort === "traffic" ? visits(b, category) - visits(a, category) : 0) || label(a).localeCompare(label(b)));
-  }, [campaign, search, statuses, events, traffic, sort, category, quickFilter]);
+    );
+  }, [campaign, search, events, traffic, category, quickFilter]);
+  const repliedCount = audienceRows.filter(r => hasReplied(r, replies)).length;
+  const filtered = useMemo(() => {
+    const replyTime = (item: Recipient) => Date.parse(replies[item.attempt?.id ?? ""]?.at) || 0;
+    return audienceRows.filter(r => matchesStatus(r, statuses, replies)).sort((a, b) =>
+      (newestFirst ? replyTime(b) - replyTime(a) : sort === "traffic" ? visits(b, category) - visits(a, category) : 0)
+      || label(a).localeCompare(label(b)));
+  }, [audienceRows, replies, statuses, newestFirst, sort, category]);
   const current = filtered.find(item => item.phone === phone) || filtered[0];
+  const hasThreads = filtered.some(item => item.attempt?.conversationId);
+  const threadId = current?.attempt?.conversationId;
+  const showThread = !!threadId && openThread === threadId && phone === current?.phone;
   const filterCount = Number(traffic) + statuses.length + category.length + events.length;
-  const hasFilters = filterCount + Number(sort !== "name");
+  const hasFilters = filterCount + Number(sort === "traffic");
   const clear = () => {
     changeAudience({ categories: [], statuses: [], events: [], traffic: false });
-    setSearch(""); setMobileProfile(false); setSort("name");
+    setSearch(""); setMobileProfile(false); setSort(undefined);
   };
   function closeProfile() {
-    setMobileProfile(false);
+    setMobileProfile(false); setOpenThread("");
     requestAnimationFrame(() => selected.current?.focus());
   }
   const [limit, setLimit] = useState(60);
   const list = useRef<HTMLDivElement>(null);
-  useEffect(() => { setLimit(60); list.current?.scrollTo(0, 0); setPhone(""); }, [search, statuses, events, traffic, sort, category]);
+  useEffect(() => {
+    setLimit(60); list.current?.scrollTo(0, 0); setPhone(""); setOpenThread(""); setMobileProfile(false);
+  }, [search, statuses, events, traffic, sort, category]);
   useEffect(() => {
     const id = new URLSearchParams(window.location.search).get("contact");
     const target = id && campaign?.recipients[Number(id)];
@@ -352,11 +402,21 @@ export function OutreachWorkspace() {
               <PlatformLogo platform="whatsapp" className="h-6 w-6" /><span className="truncate">{campaign.name}</span>
             </h1>
             <p className={`col-span-2 row-start-2 break-words text-xs sm:col-span-1 sm:text-sm ${muted}`}>
-              {audienceLabel && <span title={audienceLabel} className="font-medium text-slate-800 dark:text-neutral-200">
-                {audienceLabel.length > 65 && filterCount > 1 ? `${filterCount} audience filters` : audienceLabel} · </span>}
-              {filtered.length} {filtered.length === 1 ? "number" : "numbers"} · {filtered.filter(r => r.stage === "ready").length} ready · {" "}
-              {filtered.some(r => r.stage === "sending") && <span role="status">{filtered.filter(r => r.stage === "sending").length} sending · </span>}
-              {filtered.filter(r => r.stage === "sent").length} sent
+              {summaryLabel && <span title={summaryLabel} className="font-medium text-slate-800 dark:text-neutral-200">
+                {summaryLabel.length > 65 && filterCount > 1 ? `${filterCount} audience filters` : summaryLabel} · </span>}
+              {!repliesOnly && <>
+                {filtered.length} {filtered.length === 1 ? "number" : "numbers"} · {filtered.filter(r => r.stage === "ready").length} ready · {" "}
+                {filtered.some(r => r.stage === "sending") && <span role="status">{filtered.filter(r => r.stage === "sending").length} sending · </span>}
+                {filtered.filter(r => r.stage === "sent").length} sent{sentCount > 0 && " · "}
+              </>}
+              {(sentCount > 0 || repliesOnly) && <>
+                <button aria-pressed={repliesOnly} title={repliesOnly ? "Show all statuses" : "Show replies in this audience, newest first"}
+                  className={`inline-flex items-center gap-1 rounded px-1.5 py-1 align-middle font-medium transition hover:bg-accent/15 active:bg-accent/25 ${repliesOnly ? "bg-accent text-accent-fg hover:brightness-95 hover:bg-accent" : "text-slate-900 dark:text-white"}`}
+                  onClick={() => { setSort(undefined); changeAudience({ statuses: repliesOnly ? [] : ["replied"] }); }}>
+                  <ReplyIcon className="h-3.5 w-3.5" />{replyState === "loading" ? "Checking replies…" : replyState === "error" ? "Replies" : repliedCount + " replied"}
+                </button>
+                {replyState === "error" && <span role="status"> Replies may be out of date. Retrying…</span>}
+              </>}
             </p>
             <button className={`${primary} col-start-2 row-start-1 sm:row-span-2`} onClick={() => setCompose(true)} disabled={busy}>
               <PencilIcon className="hidden h-4 w-4 sm:block" />
@@ -385,7 +445,7 @@ export function OutreachWorkspace() {
                   reset={() => changeAudience({ events: [] })} />}
                 <FilterChoices title="Campaign status" selected={statuses} focusFirst={!categories.length && !category.length}
                   choices={(Object.keys(statusFilters) as StatusFilter[]).map(status =>
-                    [status, statusFilters[status], campaign.recipients.filter(r => matchesStatus(r, [status])).length])}
+                    [status, statusFilters[status], campaign.recipients.filter(r => matchesStatus(r, [status], replies)).length])}
                   toggle={value => changeAudience({ statuses: statuses.includes(value as StatusFilter)
                     ? statuses.filter(status => status !== value) : [...statuses, value as StatusFilter] })}
                   reset={() => changeAudience({ statuses: [] })} />
@@ -406,8 +466,10 @@ export function OutreachWorkspace() {
             </MenuDetails>
           </div>
           <div className={`${grid} border-y bg-slate-50 py-2 text-xs font-medium dark:bg-neutral-950 ${line} ${muted}`}>
-            <button className="flex items-center gap-1 hover:text-slate-900 dark:hover:text-white active:opacity-70" aria-label="Sort by contact name" onClick={() => setSort("name")}>
-              Contacts ({filtered.length}) {sort === "name" && <SortIcon className="h-3 w-3" direction="asc" />}
+            <button className="flex items-center gap-1 hover:text-slate-900 dark:hover:text-white active:opacity-70"
+              aria-label={repliesOnly && sort === "name" ? "Sort by latest reply" : "Sort by contact name"}
+              onClick={() => setSort(repliesOnly && sort === "name" ? undefined : "name")}>
+              {newestFirst ? "Latest replies" : "Contacts"} ({filtered.length}) {sort !== "traffic" && <SortIcon className="h-3 w-3" direction={newestFirst ? "desc" : "asc"} />}
             </button>
             {hasEvents && <span className="hidden sm:block">Event</span>}
             <span className="hidden sm:block">Website &amp; category</span>
@@ -418,14 +480,21 @@ export function OutreachWorkspace() {
           <div className="min-h-0 flex-1 overflow-y-auto" ref={list} aria-label="Outreach contacts">
             {filtered.slice(0, limit).map(item => {
               const active = item.phone === current?.phone;
+              const reply = item.attempt && replies[item.attempt.id];
+              const replied = hasReplied(item, replies);
               const eventNames = eventsFor(item);
               const site = item.people.length === 1 && topSite(item.people[0], category);
-              return <button key={item.phone} ref={active ? selected : undefined} aria-pressed={active} onClick={() => {
+              const chatId = item.stage === "sent" && item.attempt?.conversationId;
+              return <button key={item.phone} ref={active ? selected : undefined} aria-pressed={active}
+                title={chatId ? "Open WhatsApp conversation" : "View contact"} onClick={e => {
                 setPhone(item.phone); setMobileProfile(true);
+                setOpenThread(chatId || "");
                 if (window.innerWidth < 1024) requestAnimationFrame(() => back.current?.focus());
+                else if (chatId && !e.detail) requestAnimationFrame(() => conversationTab.current?.focus());
               }} className={`${grid} w-full border-b py-3 text-left text-sm transition active:bg-accent/15 focus-visible:-outline-offset-2 ${line} ${active ? "lg:bg-accent/10 lg:shadow-[inset_3px_0_0_rgb(var(--accent-rgb))]" : ""} hover:bg-slate-100 dark:hover:bg-neutral-800`}>
                 <span className="min-w-0"><span className="block truncate font-medium">{label(item)}</span>
                   <span className={`mt-0.5 block truncate text-xs ${muted}`}>{item.phone}</span>
+                  {reply && <span className="mt-1 block truncate text-xs" title={reply.preview}>{reply.preview}</span>}
                   {!!eventNames.length && <span className={`mt-1 block break-words text-xs sm:hidden ${muted}`}>{eventNames.join(" · ")}</span>}
                 </span>
                 {hasEvents && <span className="hidden min-w-0 space-y-1 break-words text-xs leading-4 sm:block">
@@ -436,22 +505,44 @@ export function OutreachWorkspace() {
                   <span className={`mt-0.5 block break-words text-xs ${muted}`}>{siteDescription(site)}</span>
                 </> : "—"}</span>
                 <span className="hidden text-right sm:block">{!site || site.visits === null ? "—" : count.format(site.visits)}</span>
-                <span className="min-w-0 justify-self-end text-right"><Badge stage={item.stage} />
+                <span className="min-w-0 justify-self-end text-right">{replied ? <>
+                  <span className="inline-flex items-center gap-1 rounded-md bg-accent px-2 py-1 text-xs font-semibold text-accent-fg">
+                    <ReplyIcon className="h-3.5 w-3.5" />Replied
+                  </span>
+                  {reply && <time dateTime={reply.at} title={new Date(reply.at).toLocaleString()} className={`mt-1 block text-xs ${muted}`}>{listTime(reply.at)}</time>}
+                </> : <><Badge stage={item.stage} />
                   {item.stage === "sent" && item.sequence && <span className={`mt-1 block max-w-28 text-xs ${muted}`}>{sequenceLabels[item.sequence.status]}</span>}
+                </>}
                 </span>
               </button>;
             })}
             {limit < filtered.length && <button className="workspace-menu-item my-2 w-full" onClick={() => setLimit(n => n + 60)}>Show more contacts</button>}
-            {!current && <div className="p-8 text-center text-sm"><p>No contacts match this view.</p><button className={`mt-4 ${button}`} onClick={clear}>Clear filters</button></div>}
+            {!current && <div className="p-8 text-center text-sm"><p role="status">{!repliesOnly ? "No contacts match this view."
+              : replyState === "loading" ? "Checking replies…" : replyState === "error" ? "Couldn’t check for replies." : "No replies in this view yet."}</p>
+              <button className={`mt-4 ${button}`} onClick={clear}>Clear filters</button></div>}
           </div>
         </div>
-        {current && <aside className={`min-h-0 w-full shrink-0 overflow-y-auto lg:block lg:w-80 lg:border-l xl:w-96 ${line} ${detailOpen ? "block" : "hidden"}`}
-          aria-label="Contact information" onKeyDown={e => { if (e.key === "Escape" && window.innerWidth < 1024) closeProfile(); }}>
-          <div className={`flex items-center gap-3 border-b px-5 py-5 ${line}`}>
+        {current && <aside className={`min-h-0 min-w-0 w-full shrink-0 flex-col lg:flex lg:border-l ${hasThreads ? "lg:w-2/5 2xl:max-w-xl" : "lg:w-80 xl:w-96"} ${line} ${detailOpen ? "flex" : "hidden"}`}
+          aria-label={showThread ? "WhatsApp conversation" : "Contact information"}
+          onKeyDown={e => { if (e.key === "Escape" && !e.defaultPrevented && !showThread && window.innerWidth < 1024) closeProfile(); }}>
+          <div className={`flex shrink-0 items-center gap-2 border-b ${threadId ? "px-3 py-2" : "px-5 py-5"} ${line}`}
+            onKeyDown={e => { if (e.key === "Escape") { e.stopPropagation(); closeProfile(); } }}>
             <button ref={back} aria-label="Back to contacts" className="rail-control lg:hidden" onClick={closeProfile}><ArrowLeftIcon className="h-5 w-5" /></button>
-            <h2 className="font-semibold">Contact information</h2>
+            {threadId ? <>
+              <div role="group" aria-label="Contact view" className="flex rounded-lg bg-slate-100 p-1 dark:bg-neutral-800">
+                {["Contact", "Conversation"].map(title => {
+                  const chat = title === "Conversation";
+                  return <button key={title} ref={chat ? conversationTab : undefined} aria-pressed={showThread === chat}
+                    className={`rounded-md px-3 py-1.5 text-sm font-medium transition active:scale-[.98] ${showThread === chat ? "bg-white shadow-sm dark:bg-neutral-700" : muted + " hover:text-slate-900 dark:hover:text-white"}`}
+                    onClick={() => { setPhone(current.phone); setOpenThread(chat ? threadId : ""); }}>{title}</button>;
+                })}
+              </div>
+              <a aria-label="Open in inbox" title="Open in inbox" className="rail-control ml-auto" href={`/?conversation=${encodeURIComponent(threadId)}`}><ExternalLinkIcon className="h-4 w-4" /></a>
+            </> : <h2 className="font-semibold">Contact information</h2>}
           </div>
-          <motion.div key={current.phone} initial={{ opacity: 0.6 }} animate={{ opacity: 1 }} transition={{ duration: 0.15 }}>
+          {showThread && current.attempt ? <div className="min-h-0 flex-1 lg:max-xl:[&_.composer-card]:grid lg:max-xl:[&_.composer-card]:grid-cols-[1fr_auto] lg:max-xl:[&_.composer-card]:gap-0 lg:max-xl:[&_.composer-card>.relative]:col-span-2 lg:max-xl:[&_.composer-card>.relative]:row-start-1 lg:max-xl:[&_.composer-toolbar]:row-start-2 lg:max-xl:[&_.composer-actions]:row-start-2">
+            <OutreachThread key={threadId} id={threadId} accountId={current.attempt.accountId} onContact={() => setOpenThread("")} />
+          </div> : <motion.div className="min-h-0 flex-1 overflow-y-auto" key={current.phone} initial={{ opacity: 0.6 }} animate={{ opacity: 1 }} transition={{ duration: 0.15 }}>
             <datalist id="outreach-categories">
               <option value="Ecom" />
               {categories.filter(([name]) => name !== "Ecom" && !name.startsWith("Ecom · ")).map(([name]) => <option key={name} value={name} />)}
@@ -460,7 +551,7 @@ export function OutreachWorkspace() {
               stop={() => void save({ action: "stopFollowUps", revision: campaign.revision, phone: current.phone })}
               setCategory={(url, category, storeType) => save({ action: "categories", revision: campaign.revision, sites: [{ url, category, storeType }] })}
               update={(stage, source = "") => void save({ action: "status", revision: campaign.revision, phone: current.phone, stage, source })} />
-          </motion.div>
+          </motion.div>}
         </aside>}
         {compose && <OutreachComposer campaign={campaign} senders={snapshot.senders} scope={filtered} current={current} category={category} events={events}
           onRunning={setRunning} audienceLabel={audienceLabel} onClose={() => setCompose(false)} request={request} onUpdate={setSnapshot} />}

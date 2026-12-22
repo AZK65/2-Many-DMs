@@ -1,10 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
+import { Prisma } from "@prisma/client";
 import { prisma, prismaReady } from "@/lib/db";
 import { getCurrentUser } from "@/lib/currentUser";
 import { change, OutreachError, outreachStore, waitForReceipt } from "@/lib/outreach-store";
 import { sameSetupOrigin } from "@/lib/setup-origin";
 import { runFollowUps } from "@/lib/outreach-follow-ups";
-import type { Recipient } from "@/lib/outreach";
+import type { OutreachReplies, Recipient } from "@/lib/outreach";
+import { MEDIA_LABEL, type MediaType } from "@/lib/types";
 import { POST as openDirectChat } from "../conversations/start/route";
 import { POST as sendMessage } from "../conversations/[id]/messages/route";
 
@@ -24,9 +26,51 @@ async function workspace() {
   return { store: outreachStore(user.id), senders, userId: user.id };
 }
 
+// Start from the exact outbound message. Earlier conversations with the same
+// person and outbound follow-ups must neither create nor erase a reply.
+async function campaignReplies(recipients: Recipient[], userId: string) {
+  const attempts = new Map(recipients.flatMap(({ stage, attempt }) =>
+    stage === "sent" && attempt?.conversationId ? [[attempt.id, attempt] as const] : []));
+  const ids = [...attempts.keys()];
+  const replies: OutreachReplies = {};
+  // Stay below SQLite's parameter limit. Only read one short preview per thread.
+  for (let i = 0; i < ids.length; i += 500) {
+    const rows = await prisma.$queryRaw<{
+      id: string; conversationId: string; accountId: string; createdAt: Date; preview: string; mediaType: MediaType | null;
+    }[]>`
+      SELECT sent.id, sent.conversationId, c.accountId, reply.createdAt,
+             substr(reply.body, 1, 160) AS preview, reply.mediaType
+      FROM Message sent
+      JOIN Conversation c ON c.id = sent.conversationId
+      JOIN Account a ON a.id = c.accountId
+      JOIN Contact t ON t.id = c.contactId
+      JOIN Message reply ON reply.id = (
+        SELECT m.id FROM Message m
+        WHERE m.conversationId = sent.conversationId AND m.createdAt > sent.createdAt
+          AND m.direction = 'in' AND m.deletedAt IS NULL
+        ORDER BY m.createdAt DESC, m.rowid DESC LIMIT 1
+      )
+      WHERE sent.id IN (${Prisma.join(ids.slice(i, i + 500))}) AND sent.direction = 'out'
+        AND a.userId = ${userId} AND a.platform = 'whatsapp' AND c.platform = 'whatsapp' AND t.isGroup = 0
+    `;
+    for (const row of rows) {
+      const attempt = attempts.get(row.id);
+      if (attempt?.conversationId !== row.conversationId || attempt.accountId !== row.accountId) continue;
+      replies[row.id] = {
+        at: row.createdAt.toISOString(),
+        preview: row.preview.trim() || (row.mediaType && MEDIA_LABEL[row.mediaType]) || "Message",
+      };
+    }
+  }
+  return replies;
+}
+
 export async function GET(req: NextRequest) {
   const { store, senders, userId } = await workspace();
   const campaign = store.read();
+  if (req.nextUrl.searchParams.has("replies")) {
+    return response(await campaignReplies(campaign?.recipients ?? [], userId));
+  }
   const conversationId = req.nextUrl.searchParams.get("conversation");
   if (!conversationId && campaign && req.nextUrl.searchParams.get("revision") === String(campaign.revision)) {
     return new NextResponse(null, { status: 204, headers: { "Cache-Control": "private, no-store" } });
