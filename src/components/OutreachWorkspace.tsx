@@ -462,7 +462,7 @@ export function OutreachWorkspace() {
               update={(stage, source = "") => void save({ action: "status", revision: campaign.revision, phone: current.phone, stage, source })} />
           </motion.div>
         </aside>}
-        {compose && <OutreachComposer campaign={campaign} senders={snapshot.senders} scope={filtered} current={current} category={category}
+        {compose && <OutreachComposer campaign={campaign} senders={snapshot.senders} scope={filtered} current={current} category={category} events={events}
           onRunning={setRunning} audienceLabel={audienceLabel} onClose={() => setCompose(false)} request={request} onUpdate={setSnapshot} />}
       </>}
     </main>

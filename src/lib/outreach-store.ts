@@ -7,6 +7,7 @@ import { canReview, matchOptIns, personalizedSteps, preview, readyFor, storeType
 
 const phone = z.string().regex(/^\+[1-9]\d{6,14}$/);
 const text = z.string().trim().max(500);
+const eventName = z.string().trim().min(1).max(160).regex(/^[^\r\n\t]+$/);
 const category = z.string().trim().min(1).max(60).regex(/^[^\r\n\t]+$/);
 const websiteCategory = category.refine(label => !/^ecom\s*·/i.test(label))
   .transform(label => label.toLowerCase() === "ecom" ? "Ecom" : label);
@@ -29,7 +30,7 @@ const entry = z.object({
   phone, hold: text, note: text,
   people: z.array(z.object({
     key: text.min(1), name: text.min(1), company: text, emails: z.array(text).max(20), sites: z.array(site).max(20),
-    events: z.array(z.string().trim().min(1).max(160).regex(/^[^\r\n\t]+$/)).max(100).transform(events => [...new Set(events)]).optional(),
+    events: z.array(eventName).max(100).transform(events => [...new Set(events)]).optional(),
     siteContext: z.object({
       summary: text.min(1), opener: text.min(1).optional(),
       sources: z.array(z.object({ label: text.min(1).max(80), url })).max(6).optional(),
@@ -48,6 +49,7 @@ export const change = z.discriminatedUnion("action", [
   z.object({ action: z.literal("categories"), revision, sites: z.array(classification).min(1).max(5000) }),
   z.object({ action: z.literal("status"), revision, phone, stage: z.enum(["ready", "review", "excluded"]), source: text }),
   z.object({ action: z.literal("send"), revision, phone, accountId: text.min(1), category: z.union([category, z.array(category).max(5000)]).optional(),
+    events: z.array(eventName).max(5000).optional(),
     message: z.string().min(1).max(4096), followUps: followUps.optional(), confirmed: z.literal(true) }),
 ]);
 export type Change = z.infer<typeof change>;
@@ -181,10 +183,11 @@ export function outreachStore(userId: string, root = process.env.DATA_DIR || pro
           } else delete item.permission;
           item.stage = cmd.stage;
         } else {
-          if (!readyFor(item, state.draft, cmd.category, state.followUps) || preview(state.draft, item, cmd.category).text !== cmd.message) {
+          if (!readyFor(item, state.draft, cmd.category, state.followUps, cmd.events) ||
+              preview(state.draft, item, cmd.category, cmd.events).text !== cmd.message) {
             throw new OutreachError("Check opt-in and the personalized message before sending.");
           }
-          const steps = personalizedSteps(state.followUps ?? [], item, cmd.category);
+          const steps = personalizedSteps(state.followUps ?? [], item, cmd.category, cmd.events);
           if (steps.length !== (cmd.followUps?.length ?? 0) || steps.some((step, i) =>
             step.text !== cmd.followUps?.[i].text || step.days !== cmd.followUps[i].days)) {
             throw new OutreachError("Review the follow-up messages and delays before sending.");

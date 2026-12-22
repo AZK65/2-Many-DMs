@@ -170,12 +170,17 @@ export function topSite(person: Person, category: CategorySelection = "") {
     !best || (site.visits ?? -1) > (best.visits ?? -1) ? site : best, undefined);
 }
 
-export function preview(draft: string, entry: Entry, category: CategorySelection = "") {
+const eventList = new Intl.ListFormat("en", { type: "conjunction" });
+
+export function preview(draft: string, entry: Entry, category: CategorySelection = "", events: string[] = []) {
   const person = entry.people[0];
   const site = topSite(person, category);
   const fields: Record<string, string> = {
     firstName: person.name.split(/\s+/)[0],
     name: person.name,
+    // Filter by the current audience, but only name events recorded for this person.
+    event: draft.includes("{{event}}") ? eventList.format([...new Set(person.events)]
+      .filter(name => !events.length || events.includes(name))) : "",
     company: person.company,
     website: site ? domain(site.url) : "",
     email: person.emails[0] || "",
@@ -195,14 +200,16 @@ export function canReview(entry: Recipient) {
   return !entry.hold && entry.people.length === 1 && !entry.attempt;
 }
 
-export function personalizedSteps(steps: FollowUp[], entry: Entry, category: CategorySelection = "") {
-  return steps.map(step => ({ days: step.days, text: preview(step.text, entry, category).text }));
+export function personalizedSteps(steps: FollowUp[], entry: Entry, category: CategorySelection = "", events: string[] = []) {
+  return steps.map(step => ({ days: step.days, text: preview(step.text, entry, category, events).text }));
 }
 
-export function readyFor(entry: Recipient, draft: string, category: CategorySelection = "", steps: FollowUp[] = []) {
+export function readyFor(entry: Recipient, draft: string, category: CategorySelection = "", steps: FollowUp[] = [], events: string[] = []) {
   return canReview(entry) && entry.stage === "ready" && !!entry.permission?.source && !!draft.trim()
-    && (!category.length || !!topSite(entry.people[0], category)) && !preview(draft, entry, category).missing.length
-    && steps.every(step => !!step.text.trim() && !preview(step.text, entry, category).missing.length);
+    && (!category.length || !!topSite(entry.people[0], category))
+    && (!events.length || !!entry.people[0].events?.some(name => events.includes(name)))
+    && !preview(draft, entry, category, events).missing.length
+    && steps.every(step => !!step.text.trim() && !preview(step.text, entry, category, events).missing.length);
 }
 
 // Pasting spreadsheet cells imports data only. No column can opt someone in.

@@ -358,6 +358,36 @@ test("event names survive import and opt-in, count unique numbers and never impl
   assert.equal(params.toString(), "");
 });
 
+test("event personalization uses each person's registrations and honors the event filter", t => {
+  const { store } = setup(t);
+  const names = ["Spring Meetup", "Summer 1% & Friends"];
+  const [guest] = pastedEntries(["Alex", entry.phone, "", "", "", "", "", "", "", names.join("; ")].join("\t"));
+  const draft = "Hi {{firstName}}, thanks for coming to {{event}}!";
+  const steps = [{ days: 2, text: "How was {{event}}?" }];
+  store.apply(change.parse({ ...audience, entries: [guest] }));
+  store.apply({ action: "draft", revision: 1, draft, followUps: steps });
+  const state = store.apply({ action: "optIns", revision: 2, phones: [guest.phone], source: "Registration form" });
+  const [r] = state.recipients;
+  assert.equal(preview(draft, r).text, "Hi Alex, thanks for coming to Spring Meetup and Summer 1% & Friends!");
+  const events = ["Other", names[1]];
+  const message = "Hi Alex, thanks for coming to Summer 1% & Friends!";
+  assert.equal(preview(draft, r, [], events).text, message);
+  assert.equal(readyFor(r, draft, [], steps, events), true);
+  assert.equal(readyFor(r, draft, [], steps, ["Other"]), false);
+  const noEvent = { ...r, people: entry.people };
+  assert.deepEqual(preview(draft, noEvent).missing, ["{{event}}"]);
+  assert.equal(readyFor(noEvent, draft), false);
+  assert.equal(readyFor(noEvent, "Hi", [], steps), false);
+  assert.equal(readyFor(noEvent, "Hi"), true);
+  const followUps = [{ days: 2, text: "How was Summer 1% & Friends?" }];
+  const cmd = { action: "send", phone: r.phone, revision: state.revision, accountId: "connected", confirmed: true, message, events, followUps };
+  assert.throws(() => store.apply(change.parse({ ...cmd, events: [names[0]] })), /personalized/);
+  assert.throws(() => store.apply(change.parse({ ...cmd, followUps: steps })), /follow-up/);
+  const sent = store.apply(change.parse(cmd)).recipients[0];
+  assert.equal(sent.attempt?.text, message);
+  assert.deepEqual(sent.sequence?.steps, followUps);
+});
+
 test("one contact matching two choices is reviewed once and only changes status when claimed", t => {
   const { store } = setup(t);
   const entries = pastedEntries([
