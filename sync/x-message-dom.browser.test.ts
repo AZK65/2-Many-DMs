@@ -28,6 +28,16 @@ test("real X text-wrapper structure excludes both timestamp copies without trimm
     assert.deepEqual(rows.map(row => row.text), samples);
     assert.ok(rows.every(row => row.timeText === "11:45 AM"));
     assert.deepEqual(rows.map(row => row.direction), samples.map((_, i) => i % 2 ? "out" : "in"));
+    await page.evaluate(() => {
+      const root = document.querySelector('[data-testid="xchatEmbedRoute"]')!.shadowRoot!;
+      const rows = root.querySelectorAll('[data-side]');
+      rows[0].insertAdjacentHTML("beforeend", '<span aria-label="Seen">Seen</span>');
+      rows[1].insertAdjacentHTML("beforeend", '<span data-testid="message-status">Seen</span>');
+      rows[3].querySelector('[dir="auto"]')!.setAttribute("aria-label", "Seen");
+      rows[5].insertAdjacentHTML("beforeend", '<span hidden aria-label="Seen"></span>');
+    });
+    const receipts = await page.evaluate(readXMessageDom);
+    assert.deepEqual(receipts.filter(row => row.peerSeen).map(row => row.id), [rows[1].id]);
     for (const text of samples) {
       assert.equal(richerXMessageText(`${text}\n11:45 AM\n11:45 AM`, text), text);
     }

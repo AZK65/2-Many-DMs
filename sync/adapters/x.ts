@@ -89,6 +89,7 @@ interface ScrapedConversation {
   timeLabel?: string;
 }
 interface ScrapedMessage {
+  peerSeen?: boolean;
   sender?: InboundMessage["sender"];
   id: string;
   direction: "in" | "out";
@@ -132,6 +133,7 @@ function previewSignature(conversation: ScrapedConversation): string {
 
 export class XAdapter implements Adapter {
   onTyping?: Adapter["onTyping"];
+  onPeerReceipt?: Adapter["onPeerReceipt"];
   platform = "x" as const;
   private browser?: Browser;
   // Keep only the two inbox views mounted so XChat's live updates can arrive
@@ -1072,6 +1074,9 @@ export class XAdapter implements Adapter {
     for (const message of orderXMinuteMessages(messages)) {
       if (!current()) throw new Error("X history interrupted; retrying later");
       if (!message.text && !message.attachments?.length) continue;
+      if (!source.isGroup && message.direction === "out" && message.peerSeen) {
+        this.onPeerReceipt?.({ chat: chatExternalId, id: message.id, status: "seen" });
+      }
       // Only a native ID with a verified date, or its already-saved date, can
       // enter history. Never use the read/import clock to invent a sent time.
       const existing = !message.timestamp ? await prisma.message.findUnique({ where: { externalKey: `x:${message.id}` }, select: { createdAt: true } }) : null;

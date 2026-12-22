@@ -16,6 +16,11 @@ test("reply filters include one-off and completed sends without hiding delivery 
   const item = { ...entry, attempt, stage: "sent" as const };
   const replies = { first: { at: new Date().toISOString(), preview: "Hi" } };
   assert.ok(matchesStatus(item, ["replied"], replies));
+  assert.ok(!matchesStatus(item, ["seen"], replies));
+  assert.ok(!matchesStatus(item, ["seen"], replies, { first: "delivered" }));
+  assert.ok(matchesStatus(item, ["seen"], {}, { first: "seen" }));
+  assert.ok(matchesStatus(item, ["seen"], replies, { first: "seen" }));
+  assert.ok(!matchesStatus({ ...item, stage: "unconfirmed" }, ["seen"], replies, { first: "seen" }));
   assert.ok(matchesStatus(item, ["sent"], replies));
   assert.ok(!matchesStatus(item, ["replied"]));
   assert.ok(!matchesStatus({ ...item, attempt: { ...attempt, id: "second" } }, ["replied"], replies));

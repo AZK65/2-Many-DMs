@@ -3456,7 +3456,8 @@ export function ChatThread({
             const translationPending =
               translatingMessageId === m.id || autoTranslatingIds.has(m.id);
             const focused = m.id === renderedFocusMessageId;
-            const showTimestamp = conversation.isGroup || showDirectMessageTimestamp({
+            const peerStatus = !conversation.isGroup && deliveryStatus === "sent" && !m.deletedAt ? m.peerStatus : undefined;
+            const showTimestamp = conversation.isGroup || (peerStatus && peerStatus !== next?.peerStatus) || showDirectMessageTimestamp({
               lastOfRun, focused, deliveryStatus, externalKey: m.externalKey,
             });
             return (
@@ -3867,6 +3868,9 @@ export function ChatThread({
                       }
                     >
                       <time dateTime={m.createdAt}>{clockTime(m.createdAt)}</time>
+                      {peerStatus && <span className={peerStatus === "seen" ? "font-medium text-emerald-700 dark:text-emerald-400" : undefined}>
+                        {peerStatus === "seen" ? " · Seen" : " · Delivered"}
+                      </span>}
                       {m.editedAt && !m.deletedAt && <span title={new Date(m.editedAt).toLocaleString()}> · Edited</span>}
                       {(deliveryStatus === "sending" || deliveryStatus === "pending") && (
                         <span title="Waiting for the platform to confirm delivery."> · Confirming…</span>

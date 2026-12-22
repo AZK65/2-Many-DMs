@@ -209,8 +209,8 @@ export function outreachStore(userId: string, root = process.env.DATA_DIR || pro
       if (item.attempt?.id !== id || item.stage !== "sending") throw new OutreachError("Check delivery in the inbox.");
       item.stage = stage;
       item.attempt.conversationId = conversationId;
+      if (externalId) item.attempt.externalId = externalId;
       if (item.sequence && stage === "sent" && conversationId && externalId) {
-        item.attempt.externalId = externalId;
         scheduleNext(item.sequence, Date.now());
       }
       return state;

@@ -156,6 +156,7 @@ function isMembershipAction(msg: any) {
 
 export class TelegramAdapter implements Adapter {
   onTyping?: Adapter["onTyping"];
+  onPeerReceipt?: Adapter["onPeerReceipt"];
   platform = "telegram" as const;
   readonly resyncKeepsConnection = true;
   private client: TelegramClient;
@@ -810,6 +811,14 @@ export class TelegramAdapter implements Adapter {
 
   refreshRecent(chatExternalId: string): void { this.recentRefresh.request(chatExternalId); }
 
+  private recordDialogReceipt(d: { isUser: boolean; entity?: any; dialog?: any }) {
+    const chat = d.entity?.id?.toString();
+    const through = d.dialog?.readOutboxMaxId;
+    if (d.isUser && chat && chat !== this.selfId && through > 0) {
+      this.onPeerReceipt?.({ chat, through: String(through) });
+    }
+  }
+
   private initializeSync(): void {
     // Register live handlers before starting history import. Backfill can take
     // a long time when chats contain media; live DMs must never wait behind it.
@@ -848,6 +857,16 @@ export class TelegramAdapter implements Adapter {
         const topic = update.topMsgId || (this.forumTopics.has(id) ? 1 : undefined);
         this.onTyping?.({ chat: topic ? `${id}__t${topic}` : id, actor, name: this.senderNames.get(actor),
           active: update.action?.className === "SendMessageTypingAction" });
+      });
+
+      // Outbox positions are the other person's reads. Inbox updates below
+      // only describe our own devices.
+      this.client.addEventHandler((update: any) => {
+        if (this.stopped || update?.className !== "UpdateReadHistoryOutbox") return;
+        const chat = update.peer?.userId?.toString();
+        if (chat && chat !== this.selfId && update.maxId > 0) {
+          this.onPeerReceipt?.({ chat, through: String(update.maxId) });
+        }
       });
 
       // Read-state sync: Telegram pushes UpdateReadHistoryInbox when you read a
@@ -894,6 +913,7 @@ export class TelegramAdapter implements Adapter {
           const full = Date.now() - fullDiscoveryAt >= 24 * 60 * 60_000;
           const dialogs = await this.client.getDialogs(full ? {} : { limit: 100 });
           for (const d of dialogs) if (d.entity && (d.isUser || d.isGroup || d.isChannel)) {
+            this.recordDialogReceipt(d);
             // Include the peer kind: user and channel numeric IDs can overlap.
             const id = `${d.entity.className}:${String(d.entity.id)}`;
             knownDialogs.set(id, { id, latestId: Number((d as any).message?.id || 0), entity: d.entity });
@@ -962,6 +982,7 @@ export class TelegramAdapter implements Adapter {
     for (const [processedIndex, { dialog: d, dialogIndex }] of work.entries()) {
       await this.waitForOutboundPriority();
       if (!(d.isUser || d.isGroup || d.isChannel) || !d.entity) continue;
+      this.recordDialogReceipt(d);
       const chat: any = d.entity;
       const ingest = async (msgs: any[]) => {
         for (const msg of [...msgs].reverse()) {

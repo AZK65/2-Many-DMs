@@ -60,6 +60,24 @@ func (w eventWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+func TestReadReceiptPreservesActorAndTargetSequence(t *testing.T) {
+	output := eventWriter{make(chan map[string]any, 1)}
+	b := &bridge{output: output}
+	b.event(context.Background(), &types.ConversationRead{ID: "9", ConversationID: "1:2", LastReadEventID: "7"})
+	if len(output.emitted) != 0 {
+		t.Fatal("a receipt with no sender could be our own read")
+	}
+	b.event(context.Background(), &types.ConversationRead{ID: "9", ConversationID: "1:2", SenderID: "2", LastReadEventID: "7"})
+	select {
+	case evt := <-output.emitted:
+		if evt["event"] != "peer_read" || evt["actor"] != "2" || evt["through"] != "7" || evt["conversationId"] != "1:2" {
+			t.Fatal("receipt did not preserve target sequence and sender")
+		}
+	default:
+		t.Fatal("missing read receipt")
+	}
+}
+
 func TestEventRequiresDurableParentAcknowledgement(t *testing.T) {
 	for _, accepted := range []bool{false, true} {
 		output := eventWriter{make(chan map[string]any, 1)}

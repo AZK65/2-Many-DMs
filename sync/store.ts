@@ -1,5 +1,6 @@
 import { PrismaClient } from "@prisma/client";
 import type { InboundMessage, InboundReaction } from "./adapters/types";
+import { linkedAddress } from "../src/lib/whatsapp-peers";
 import { isPlaceholderIdentity, type WhatsAppIdentity } from "./whatsapp-identity";
 import { isXTypingPreview, isNativeXMessageKey, normalizeXMessageText, richerXMessageText, xPreviewMatchesText } from "./x-message-text";
 import { telegramPlaceholderRepair } from "./telegram-message-content";
@@ -67,6 +68,7 @@ async function persistReadNow(
 // re-running backfill or receiving our own echoed sends won't create duplicates.
 async function persistInboundNow(m: InboundMessage): Promise<string | null> {
   if (m.platform === "x" && m.messageExternalId.startsWith("x:preview:") && isXTypingPreview(m.body)) return null;
+  const directWhatsApp = m.platform === "whatsapp" && !m.isGroup && !m.groupEvent;
   const contact = await prisma.contact.upsert({
     where: { externalKey: m.contact.externalKey },
     create: {
@@ -78,7 +80,7 @@ async function persistInboundNow(m: InboundMessage): Promise<string | null> {
     },
     update: m.groupEvent ? { isGroup: true } : {
       // Transient platform profile hydration must not erase a saved identity.
-      ...((m.platform !== "whatsapp" || !isPlaceholderIdentity(m.contact.name)) &&
+      ...(!directWhatsApp && (m.platform !== "whatsapp" || !isPlaceholderIdentity(m.contact.name)) &&
         (m.platform !== "x" || !isXPlaceholderIdentity(m.contact.name))
         ? { name: m.contact.name } : {}),
       ...(m.platform !== "x" || !isXPlaceholderIdentity(m.contact.handle) ? { handle: m.contact.handle } : {}),
@@ -87,6 +89,25 @@ async function persistInboundNow(m: InboundMessage): Promise<string | null> {
       ...(m.contact.avatarUrl ? { avatarUrl: m.contact.avatarUrl } : {}),
     },
   });
+
+  // A push name can fill a placeholder but must not overwrite a contact
+  // already named by the user or a confirmed outreach send.
+  if (directWhatsApp && isPlaceholderIdentity(contact.name)) {
+    let name = m.contact.name;
+    if (m.accountId && isPlaceholderIdentity(name)) {
+      const externalId = await linkedAddress(m.accountId, m.chatExternalId);
+      if (externalId) {
+        const peer = await prisma.conversation.findFirst({
+          where: { accountId: m.accountId, platform: "whatsapp", externalId, contact: { isGroup: false } },
+          select: { contact: { select: { name: true } } },
+        });
+        if (peer) name = peer.contact.name;
+      }
+    }
+    if (!isPlaceholderIdentity(name)) await prisma.contact.updateMany({
+      where: { id: contact.id, name: contact.name, isGroup: false }, data: { name },
+    });
+  }
 
   // For group messages, resolve the member who sent it (their externalKey
   // matches their 1:1 contact when one exists, so tags are shared).

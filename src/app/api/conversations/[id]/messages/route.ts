@@ -12,6 +12,8 @@ import {
   type Platform,
 } from "@/lib/platforms";
 import { translateText } from "@/lib/translation";
+import { relatedChats } from "@/lib/whatsapp-peers";
+import { peerStatuses } from "@/lib/peer-receipts";
 import { parseDeliveryIds } from "@/lib/message-delivery";
 import { canRetryFailedMessageInPlace } from "@/lib/message-retry";
 
@@ -103,6 +105,7 @@ export async function GET(
           externalId: true,
           accountId: true,
           inboxCategory: true,
+          contact: { select: { isGroup: true } },
         },
       })
     : await prisma.conversation.update({
@@ -117,23 +120,33 @@ export async function GET(
           externalId: true,
           accountId: true,
           inboxCategory: true,
+          contact: { select: { isGroup: true } },
         },
       });
 
-  // …and marks it read on the platform too (two-way sync), so it doesn't show
-  // unread on your phone. Fire-and-forget; the worker no-ops if it can't.
+  const peers = guest ? [] : (await relatedChats(prisma, [{ ...conversation, id: params.id }])).get(params.id) ?? [];
+  const thread = peers.length ? { in: [params.id, ...peers.map(c => c.id)] } : params.id;
+  // Only an explicit open can mark either part of the conversation read.
   if (markRead && conversation.externalId) {
+    if (peers.length) {
+      await prisma.conversation.updateMany({
+        where: { id: { in: peers.map(c => c.id) }, unread: { gt: 0 } },
+        data: { unread: 0, hasUnreadMention: false, lastOpenedAt: new Date() },
+      });
+    }
     const controlUrl = process.env.SYNC_CONTROL_URL || "http://localhost:4001";
-    fetch(`${controlUrl}/read`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        platform: conversation.platform,
-        accountId: conversation.accountId,
-        chatExternalId: conversation.externalId,
-        inboxCategory: conversation.inboxCategory,
-      }),
-    }).catch(() => {});
+    for (const chatExternalId of [conversation.externalId, ...peers.map(c => c.externalId)]) {
+      fetch(`${controlUrl}/read`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          platform: conversation.platform,
+          accountId: conversation.accountId,
+          chatExternalId,
+          inboxCategory: conversation.inboxCategory,
+        }),
+      }).catch(() => {});
+    }
   }
 
   const after = req.nextUrl.searchParams.get("after");
@@ -148,7 +161,7 @@ export async function GET(
   const focusedMessage = focus || focusExternalKey
     ? await prisma.message.findFirst({
         where: {
-          conversationId: params.id,
+          conversationId: thread,
           ...(focus ? { id: focus } : { externalKey: focusExternalKey! }),
         },
         select: { id: true, createdAt: true },
@@ -156,7 +169,7 @@ export async function GET(
     : null;
   const messages = await prisma.message.findMany({
     where: {
-      conversationId: params.id,
+      conversationId: thread,
       ...(after ? { createdAt: { gt: new Date(after) } } : {}),
       ...(before ? { createdAt: { lt: new Date(before) } } : {}),
       ...(!after && !before && focusedMessage
@@ -211,6 +224,14 @@ export async function GET(
       return id && target ? [[id, target] as const] : [];
     })
   );
+  const receipts = new Map<string, NonNullable<MessageDTO["peerStatus"]>>();
+  if (!guest) {
+    for (const chat of [{ id: params.id, externalId: conversation.externalId }, ...peers]) {
+      const rows = page.filter(m => m.conversationId === chat.id);
+      const statuses = await peerStatuses(prisma, { ...conversation, externalId: chat.externalId }, rows);
+      for (const [id, status] of statuses) receipts.set(id, status);
+    }
+  }
   const data: MessageDTO[] = page.map((m) => {
     // Keep GET read-only. Previously every 2.5-second refresh opened a write
     // transaction just to age pending delivery labels, which competed with the
@@ -227,6 +248,7 @@ export async function GET(
       id: m.id,
       externalKey: m.externalKey,
       body: m.body,
+      peerStatus: receipts.get(m.id),
       originalBody: m.originalBody,
       translatedBody: m.translatedBody,
       translationSourceLanguage: m.translationSourceLanguage,
@@ -283,17 +305,17 @@ export async function GET(
   // absence from the newest page alone is NOT evidence of deletion.
   const observedIds = parseDeliveryIds(req.nextUrl.searchParams.get("observedIds"));
   const observedRows = observedIds.length ? await prisma.message.findMany({
-    where: { conversationId: params.id, id: { in: observedIds } }, select: { id: true },
+    where: { conversationId: thread, id: { in: observedIds } }, select: { id: true },
   }) : [];
   const presentIds = new Set(observedRows.map(message => message.id));
   const deliveries = deliveryMessageIds.length ? await prisma.message.findMany({
-    where: { conversationId: params.id, direction: "out", id: { in: deliveryMessageIds } },
+    where: { conversationId: thread, direction: "out", id: { in: deliveryMessageIds } },
   }) : [];
   // Only refresh requested attachments from this exact conversation. These
   // compact receipts cover downloads that finish outside the newest page.
   const mediaIds = parseDeliveryIds(req.nextUrl.searchParams.get("mediaIds"));
   const mediaUpdates = mediaIds.length ? await prisma.message.findMany({
-    where: { conversationId: params.id, id: { in: mediaIds }, mediaUrl: { not: null }, deletedAt: null },
+    where: { conversationId: thread, id: { in: mediaIds }, mediaUrl: { not: null }, deletedAt: null },
     select: { id: true, externalKey: true, mediaType: true, mediaUrl: true, mediaName: true,
       mediaIsGif: true, editedAt: true, deletedAt: true },
   }) : [];
@@ -325,6 +347,7 @@ export async function POST(
     select: {
       id: true,
       contactId: true,
+      contact: { select: { isGroup: true } },
       platform: true,
       externalId: true,
       accountId: true,
@@ -565,9 +588,11 @@ export async function POST(
   }
 
   const createdAt = new Date();
+  const replyPeers = replyToMessageId && req.headers.get("x-tmd-guest") !== "1"
+    ? (await relatedChats(prisma, [conversation])).get(params.id) ?? [] : [];
   const replyTarget = replyToMessageId
     ? await prisma.message.findFirst({
-        where: { id: replyToMessageId, conversationId: params.id },
+        where: { id: replyToMessageId, conversationId: { in: [params.id, ...replyPeers.map(c => c.id)] } },
         include: { senderContact: { select: { name: true } } },
       })
     : null;

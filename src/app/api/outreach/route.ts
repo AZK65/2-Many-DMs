@@ -4,8 +4,9 @@ import { prisma, prismaReady } from "@/lib/db";
 import { getCurrentUser } from "@/lib/currentUser";
 import { change, OutreachError, outreachStore, waitForReceipt } from "@/lib/outreach-store";
 import { sameSetupOrigin } from "@/lib/setup-origin";
+import { outreachChats, relatedChats, syncOutreachNames } from "@/lib/whatsapp-peers";
 import { runFollowUps } from "@/lib/outreach-follow-ups";
-import type { OutreachReplies, Recipient } from "@/lib/outreach";
+import type { OutreachReceipts, OutreachReplies, Recipient } from "@/lib/outreach";
 import { MEDIA_LABEL, type MediaType } from "@/lib/types";
 import { POST as openDirectChat } from "../conversations/start/route";
 import { POST as sendMessage } from "../conversations/[id]/messages/route";
@@ -29,47 +30,60 @@ async function workspace() {
 // Start from the exact outbound message. Earlier conversations with the same
 // person and outbound follow-ups must neither create nor erase a reply.
 async function campaignReplies(recipients: Recipient[], userId: string) {
-  const attempts = new Map(recipients.flatMap(({ stage, attempt }) =>
-    stage === "sent" && attempt?.conversationId ? [[attempt.id, attempt] as const] : []));
-  const ids = [...attempts.keys()];
+  const sent = recipients.filter(r => r.stage === "sent" && r.attempt?.conversationId);
   const replies: OutreachReplies = {};
-  // Stay below SQLite's parameter limit. Only read one short preview per thread.
-  for (let i = 0; i < ids.length; i += 500) {
+  const receipts: OutreachReceipts = {};
+  // Each attempt may span a phone thread and a verified linked-ID thread.
+  for (let i = 0; i < sent.length; i += 120) {
+    const chats = await outreachChats(prisma, userId, sent.slice(i, i + 120));
+    if (!chats.length) continue;
+    const aliases = await relatedChats(prisma, chats.map(c => c.chat));
+    const targets = chats.flatMap(({ id, chat }) => [chat, ...(aliases.get(chat.id) ?? [])]
+      .map(peer => Prisma.sql`(${id}, ${peer.id})`));
+    const attempts = new Map(chats.map(c => [c.id, c.item.attempt!]));
     const rows = await prisma.$queryRaw<{
-      id: string; conversationId: string; accountId: string; createdAt: Date; preview: string; mediaType: MediaType | null;
+      id: string; conversationId: string; accountId: string; createdAt: Date | null; preview: string; mediaType: MediaType | null;
+      receipt: string | null;
     }[]>`
-      SELECT sent.id, sent.conversationId, c.accountId, reply.createdAt,
+      WITH targets(attempt, thread) AS (VALUES ${Prisma.join(targets)})
+      SELECT sent.id, sent.conversationId, c.accountId, reply.createdAt, receipt.value AS receipt,
              substr(reply.body, 1, 160) AS preview, reply.mediaType
       FROM Message sent
       JOIN Conversation c ON c.id = sent.conversationId
       JOIN Account a ON a.id = c.accountId
       JOIN Contact t ON t.id = c.contactId
-      JOIN Message reply ON reply.id = (
+      LEFT JOIN PeerReceipt receipt ON receipt.accountId = c.accountId AND receipt.chat = c.externalId
+        AND receipt.key = sent.externalKey AND sent.deletedAt IS NULL
+      LEFT JOIN Message reply ON reply.id = (
         SELECT m.id FROM Message m
-        WHERE m.conversationId = sent.conversationId AND m.createdAt > sent.createdAt
+        WHERE m.conversationId IN (SELECT thread FROM targets WHERE attempt = sent.id)
+          AND m.createdAt > sent.createdAt
           AND m.direction = 'in' AND m.deletedAt IS NULL
         ORDER BY m.createdAt DESC, m.rowid DESC LIMIT 1
       )
-      WHERE sent.id IN (${Prisma.join(ids.slice(i, i + 500))}) AND sent.direction = 'out'
+      WHERE sent.id IN (SELECT attempt FROM targets) AND sent.direction = 'out'
         AND a.userId = ${userId} AND a.platform = 'whatsapp' AND c.platform = 'whatsapp' AND t.isGroup = 0
     `;
     for (const row of rows) {
       const attempt = attempts.get(row.id);
       if (attempt?.conversationId !== row.conversationId || attempt.accountId !== row.accountId) continue;
+      if (row.receipt === "seen" || row.receipt === "delivered") receipts[row.id] = row.receipt;
+      if (!row.createdAt) continue;
       replies[row.id] = {
         at: row.createdAt.toISOString(),
         preview: row.preview.trim() || (row.mediaType && MEDIA_LABEL[row.mediaType]) || "Message",
       };
     }
   }
-  return replies;
+  return { replies, receipts };
 }
 
 export async function GET(req: NextRequest) {
   const { store, senders, userId } = await workspace();
   const campaign = store.read();
-  if (req.nextUrl.searchParams.has("replies")) {
-    return response(await campaignReplies(campaign?.recipients ?? [], userId));
+  if (req.nextUrl.searchParams.has("activity") || req.nextUrl.searchParams.has("replies")) {
+    const activity = await campaignReplies(campaign?.recipients ?? [], userId);
+    return response(req.nextUrl.searchParams.has("activity") ? activity : activity.replies);
   }
   const conversationId = req.nextUrl.searchParams.get("conversation");
   if (!conversationId && campaign && req.nextUrl.searchParams.get("revision") === String(campaign.revision)) {
@@ -79,12 +93,17 @@ export async function GET(req: NextRequest) {
     if (!campaign) return response(null);
     const chat = await prisma.conversation.findFirst({
       where: { id: conversationId, platform: "whatsapp", account: { userId }, contact: { isGroup: false } },
-      select: { externalId: true, contact: { select: { phone: true } } },
+      select: { id: true, platform: true, accountId: true, externalId: true, contact: { select: { phone: true, isGroup: true } } },
     });
     if (!chat) return response(null);
     const digits = chat.externalId?.match(/^(\d{7,15})@(c\.us|s\.whatsapp\.net)$/)?.[1];
     const number = digits ? "+" + digits : chat.contact.phone;
     let index = campaign.recipients.findIndex(r => r.attempt?.conversationId === conversationId);
+    if (index < 0) {
+      const linked = (await relatedChats(prisma, [chat])).get(chat.id);
+      index = campaign.recipients.findIndex(r => r.attempt?.accountId === chat.accountId &&
+        linked?.some(peer => peer.id === r.attempt?.conversationId));
+    }
     if (index < 0) index = campaign.recipients.findIndex(r => r.phone === number);
     return response(index < 0 ? null : { name: campaign.name, index, people: campaign.recipients[index].people });
   }
@@ -112,17 +131,19 @@ async function inspectChat(item: Recipient, userId: string) {
     where: { id: attempt.conversationId, externalId: attempt.externalId, accountId: attempt.accountId,
       account: { userId, platform: "whatsapp" }, platform: "whatsapp", translationEnabled: false,
       contact: { isGroup: false }, archived: false, hidden: false, status: { not: "done" } },
-    select: { account: { select: { status: true } } },
+    select: { id: true, platform: true, externalId: true, accountId: true, contact: { select: { isGroup: true } }, account: { select: { status: true } } },
   });
   if (!chat) return "stopped";
+  const linked = (await relatedChats(prisma, [chat], true)).get(chat.id) ?? [];
+  const threads = { in: [chat.id, ...linked.map(c => c.id)] };
   const since = new Date(Math.floor(Date.parse(attempt.at) / 1000) * 1000);
   const reply = await prisma.message.findFirst({
-    where: { conversationId: attempt.conversationId, direction: "in", createdAt: { gte: since } },
+    where: { conversationId: threads, direction: "in", createdAt: { gte: since } },
     select: { id: true },
   });
   if (reply) return "replied";
   const last = await prisma.message.findFirst({
-    where: { conversationId: attempt.conversationId }, orderBy: { createdAt: "desc" },
+    where: { conversationId: threads }, orderBy: { createdAt: "desc" },
     select: { id: true, direction: true, deliveryStatus: true, deletedAt: true, body: true, externalKey: true },
   });
   if (last?.direction === "in") return "replied";
@@ -159,7 +180,7 @@ export async function POST(req: NextRequest) {
   const result = change.safeParse(await req.json().catch(() => null));
   if (!result.success) return response({ error: "Check the campaign details, website addresses and phone numbers." }, 400);
   const cmd = result.data;
-  const { store, senders } = await workspace();
+  const { store, senders, userId } = await workspace();
   try {
     if (cmd.action !== "send") return response({ campaign: store.apply(cmd), senders });
     if (!senders.some(sender => sender.id === cmd.accountId)) return response({ error: "Reconnect WhatsApp before sending." }, 409);
@@ -190,7 +211,10 @@ export async function POST(req: NextRequest) {
       }
     } catch { /* A lost response after dispatch stays unconfirmed. Never retry it here. */ }
     const campaign = store.finish(cmd.phone, attempt.id, delivery, conversationId, externalId);
-    return response({ revision: campaign.revision, recipient: campaign.recipients.find(r => r.phone === cmd.phone) });
+    const recipient = campaign.recipients.find(r => r.phone === cmd.phone)!;
+    if (delivery === "sent") await syncOutreachNames(prisma, userId, [recipient]).catch(() =>
+      console.warn("[outreach] Could not sync contact name. Send status unchanged."));
+    return response({ revision: campaign.revision, recipient });
   } catch (error) {
     return response({ error: error instanceof OutreachError ? error.message : "Could not save the campaign. Refresh to check its status." }, 409);
   }

@@ -51,8 +51,21 @@ model Account {
   updatedAt DateTime @updatedAt
 
   conversations Conversation[]
+  peerReceipts  PeerReceipt[]
 
   @@unique([userId, platform, label])
+}
+
+// Native confirmations can arrive before the send is saved. Persist only the
+// account, direct chat and native identifiers needed to match them later.
+model PeerReceipt {
+  accountId String
+  account   Account @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  chat      String
+  key       String
+  value     String
+
+  @@id([accountId, chat, key])
 }
 
 // A sticky egress proxy (ideally a 5G/mobile IP) matched to the user's region.

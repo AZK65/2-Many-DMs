@@ -167,6 +167,7 @@ export interface InboundReaction {
 }
 
 export interface Adapter {
+  onPeerReceipt?: (receipt: import("../peer-receipts").PeerSignal) => void;
   onTyping?: (update: import("../typing").TypingUpdate) => void;
   platform: Platform;
   addGroupMember?(chatExternalId: string, participantKey: string): Promise<Pick<import("../../src/lib/group-membership").MemberResult, "status" | "detail">>;

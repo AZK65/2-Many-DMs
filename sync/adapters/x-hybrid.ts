@@ -12,6 +12,7 @@ type Unlockable = Adapter & {
 /** Only ONE connector owns X at a time. An uncertain send is never retried. */
 export class XHybridAdapter implements Adapter {
   onTyping?: Adapter["onTyping"];
+  onPeerReceipt?: Adapter["onPeerReceipt"];
   platform = "x" as const;
   private primary: Unlockable;
   private active: Unlockable;
@@ -31,6 +32,7 @@ export class XHybridAdapter implements Adapter {
     this.active = this.primary;
   }
   async start(onMessage: (message: InboundMessage) => Promise<void>, onRead?: (id: string) => Promise<void>, onReaction?: (reaction: InboundReaction) => Promise<void>) {
+    this.primary.onPeerReceipt = signal => { if (this.active === this.primary) this.onPeerReceipt?.(signal); };
     this.primary.onTyping = update => { if (this.active === this.primary) this.onTyping?.(update); };
     this.callbacks = [onMessage, onRead, onReaction];
     try { await this.primary.start(...this.callbacks); }
@@ -47,6 +49,7 @@ export class XHybridAdapter implements Adapter {
       this.fallback = this.options.browserFactory?.() || new XAdapter({ ...this.options, firstSendChat });
       this.active = this.fallback;
       this.fallback.onTyping = this.onTyping;
+      this.fallback.onPeerReceipt = this.onPeerReceipt;
       await this.fallback.start(...this.callbacks!);
       if (this.stopped) await this.fallback.stop();
       this.fallbackPending = false;

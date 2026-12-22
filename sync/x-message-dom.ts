@@ -127,7 +127,14 @@ export function readXMessageDom(root: Document | ShadowRoot = document.querySele
       name: senderName, handle: senderHandle,
       avatarUrl: profile?.querySelector<HTMLImageElement>('img')?.src,
     } : undefined;
-    return { id, direction, text, dateHints, timeText, day, attachments, sender };
+    // Only trust an explicit receipt on this outgoing row, outside message
+    // content. Body text such as "Seen" is never evidence of a read.
+    const peerSeen = side === "end" && Array.from(bubble.querySelectorAll<HTMLElement>(
+      '[data-testid="message-status"], [data-testid="read-receipt"], [aria-label="Seen"], [aria-label="Read"], [title="Seen"]'
+    )).some(node => !textElement?.contains(node) && !node.contains(textElement) &&
+      !node.closest('a,button,[aria-hidden="true"]') && !!node.getClientRects().length &&
+      /^(seen|read)$/i.test((node.getAttribute("aria-label") || node.title || node.textContent || "").trim()));
+    return { id, direction, text, dateHints, timeText, day, attachments, sender, ...(peerSeen ? { peerSeen } : {}) };
   }).filter((row) => row.text || row.attachments.length);
 }
 

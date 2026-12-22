@@ -135,6 +135,17 @@ function mediaDescriptorFromWa(msg: any): {
 
 export class WhatsAppAdapter implements Adapter {
   onTyping?: Adapter["onTyping"];
+  onPeerReceipt?: Adapter["onPeerReceipt"];
+
+  private recordPeerStatus(message: any, ack: number) {
+    const chat = message.to || message.id?.remote;
+    const id = nativeMessageId(message);
+    if (!message.fromMe || !id || !chat || chat === this.client?.info?.wid?._serialized ||
+        chat === (this.client?.info as any)?.lid?._serialized || !/^\d+@(c\.us|lid)$/.test(chat)) return;
+    // whatsapp-web.js ACK_DEVICE, ACK_READ, ACK_PLAYED.
+    if (ack === 2 || ack === 3 || ack === 4) this.onPeerReceipt?.({ chat, id, status: ack === 2 ? "delivered" : "seen" });
+  }
+
   platform = "whatsapp" as const;
   private client!: Client;
   private state: AdapterStatus["state"] = "starting";
@@ -1111,6 +1122,9 @@ export class WhatsAppAdapter implements Adapter {
     });
 
     // message_create fires for both inbound messages and our own sends.
+    client.on("message_ack", (message, ack) => {
+      if (this.isCurrentClient(client)) this.recordPeerStatus(message, ack);
+    });
     client.on("message_reaction", async (r: any) => {
       if (!this.isCurrentClient(client)) return;
       if (!this.onReaction) return;
@@ -1193,6 +1207,7 @@ export class WhatsAppAdapter implements Adapter {
       }));
       event = membershipBody(action, actor, ids, id => names.get(id));
     }
+    if (!group) this.recordPeerStatus(msg, msg.ack);
     const incomingMediaType = msg.hasMedia ? mediaTypeFromWa(msg.type) : null;
     if (!event && !String(msg.body || "").trim() && !incomingMediaType) return null;
 

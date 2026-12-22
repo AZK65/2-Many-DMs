@@ -37,6 +37,9 @@ import { MessageMutations } from "./message-mutations";
 import { GroupMembership } from "./group-membership";
 import { acquireWorkerLocks } from "./worker-lock";
 import { recordDeliveryReceipt } from "./delivery-receipt";
+import { syncOutreachNames } from "../src/lib/whatsapp-peers";
+import { outreachStore } from "../src/lib/outreach-store";
+import { PeerReceipts } from "./peer-receipts";
 import { publishInboxChange } from "../src/lib/inbox-events";
 import { DeliveryAttempts } from "./delivery-attempts";
 import { MessageRetention, canonicalWhatsAppMessage } from "./retention";
@@ -49,6 +52,7 @@ import { createHash } from "node:crypto";
 
 // One adapter instance per connected account, keyed by accountId.
 const typing = new TypingState(publishTypingChange);
+const peerReceipts = new PeerReceipts(prisma, publishInboxChange);
 const adapters = new Map<string, Adapter>();
 const accountMeta = new Map<string, { platform: string; label: string | null }>();
 const accountVersions = new Map<string, string>();
@@ -471,7 +475,18 @@ async function reconcileAdapters() {
       if (acc.platform === "x" && acc.driver !== "api") pinMemories.set(acc.id, pinMemoryForAccount(acc));
       adapters.set(acc.id, adapter);
       accountVersions.set(acc.id, version);
+      if (acc.platform === "whatsapp") {
+        void prisma.account.findUnique({ where: { id: acc.id }, select: { userId: true } }).then(async owner => {
+          if (!owner?.userId) return;
+          const sent = outreachStore(owner.userId).read()?.recipients.filter(r =>
+            r.stage === "sent" && r.attempt?.accountId === acc.id) ?? [];
+          await syncOutreachNames(prisma, owner.userId, sent);
+        }).catch(() => console.warn("[outreach] Contact name sync unavailable."));
+      }
       accountMeta.set(acc.id, { platform: acc.platform, label: acc.label });
+      adapter.onPeerReceipt = signal => {
+        if (!shuttingDown && adapters.get(acc.id) === adapter) peerReceipts.record(acc.id, acc.platform, signal);
+      };
       adapter.onTyping = update => {
         if (!shuttingDown && adapters.get(acc.id) === adapter) {
           typing.update(acc.id, update, acc.platform === "discord" ? 10_000 : 7000);
@@ -1473,6 +1488,7 @@ async function shutdown(signal: string): Promise<void> {
       )
     )
   );
+  await peerReceipts.flush();
   await prisma.$disconnect().catch(() => {});
   process.exit(0);
 }

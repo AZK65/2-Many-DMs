@@ -8,7 +8,7 @@ import { listTime } from "@/lib/time";
 import {
   canReview, categoryCounts, deliveryView, domain, eventCounts, eventsFor, hasReplied, matchesStatus, merchantSearch, pastedEntries, readAudience,
   sequenceLabels, siteCategory, siteDescription, siteLabel, stageNames, statusFilters, storeTypes, toggleCategory, topSite, writeAudience,
-  type OutreachReplies, type Person, type Recipient, type Site, type Snapshot, type Stage, type StatusFilter, type StoreType,
+  type OutreachReceipts, type OutreachReplies, type Person, type Recipient, type Site, type Snapshot, type Stage, type StatusFilter, type StoreType,
 } from "@/lib/outreach";
 import { ArrowLeftIcon, ExternalLinkIcon, FunnelIcon, GlobeIcon, MailIcon, PencilIcon, ReplyIcon, SearchIcon, SortIcon } from "./icons";
 import { CopyValue, OutreachSite, WebsiteContext } from "./OutreachSite";
@@ -40,7 +40,11 @@ async function request(body?: unknown) {
   return data;
 }
 
-function Badge({ stage }: { stage: Stage }) {
+function Badge({ stage, receipt }: { stage: Stage; receipt?: OutreachReceipts[string] }) {
+  if (stage === "sent" && receipt) return <span title={receipt === "seen" ? "WhatsApp confirmed the first campaign message was read." : "WhatsApp confirmed delivery. No read receipt yet."}
+    className={`inline-flex rounded-md px-2 py-1 text-xs font-medium ${receipt === "seen" ? "bg-sky-50 text-sky-800 dark:bg-sky-400/15 dark:text-sky-300" : "bg-slate-100 text-slate-700 dark:bg-neutral-800 dark:text-neutral-200"}`}>
+    {receipt === "seen" ? "Seen" : "Delivered"}
+  </span>;
   const color = stage === "ready" || stage === "sent" ? "bg-accent/10 text-emerald-800 dark:text-accent"
     : stage === "review" ? "bg-slate-100 text-slate-600 dark:bg-neutral-800 dark:text-neutral-300"
     : "bg-amber-50 text-amber-900 dark:bg-amber-400/10 dark:text-amber-300";
@@ -117,7 +121,8 @@ function Profile({ person, busy, setCategory, category }: { person: Person; busy
   </section>;
 }
 
-function Details({ item, busy, update, setCategory, category, stop }: {
+function Details({ item, busy, update, setCategory, category, stop, receipt }: {
+  receipt?: OutreachReceipts[string];
   setCategory: SetCategory; category: string[]; stop: () => void;
   item: Recipient; busy: boolean; update: (stage: "ready" | "excluded" | "review", source?: string) => void;
 }) {
@@ -128,7 +133,7 @@ function Details({ item, busy, update, setCategory, category, stop }: {
     <div className={`flex items-center gap-2 border-b py-4 ${line}`}>
       <PlatformLogo platform="whatsapp" className="h-5 w-5" />
       <span className="text-sm font-medium">{item.phone}</span><CopyValue value={item.phone} />
-      <div className="ml-auto"><Badge stage={item.stage} /></div>
+      <div className="ml-auto"><Badge stage={item.stage} receipt={receipt} /></div>
     </div>
     {sequence && <section className={`space-y-2 border-b py-4 text-sm ${line}`}>
       <h3 className="font-semibold">{sequenceLabels[sequence.status]}</h3>
@@ -147,6 +152,9 @@ function Details({ item, busy, update, setCategory, category, stop }: {
     {item.attempt && <div className="mt-5 space-y-2 text-sm">
       <h3 className="font-semibold">Message · {new Date(item.attempt.at).toLocaleDateString()}</h3>
       <p className="whitespace-pre-wrap break-words">{item.attempt.text}</p>
+      {item.stage === "sent" && <p className={`text-xs ${muted}`}>{receipt === "seen"
+        ? "WhatsApp confirmed this message was seen."
+        : "No read receipt available. This message may still have been read."}</p>}
       {item.stage !== "sent" && item.stage !== "sending" && <p className={muted}>Check delivery manually before contacting this number again.</p>}
     </div>}
     {canReview(item) && <div className="mt-5 space-y-3 text-sm">
@@ -220,8 +228,8 @@ function FilterChoices({ title, choices, selected, toggle, reset, focusFirst }: 
   </fieldset>;
 }
 
-function useOutreachReplies(sentCount: number) {
-  const [replies, setReplies] = useState<OutreachReplies>({});
+function useOutreachActivity(sentCount: number) {
+  const [activity, setActivity] = useState<{ replies: OutreachReplies; receipts: OutreachReceipts }>({ replies: {}, receipts: {} });
   const [state, setState] = useState<"loading" | "ready" | "error">("loading");
   useEffect(() => {
     if (!sentCount) return;
@@ -230,11 +238,11 @@ function useOutreachReplies(sentCount: number) {
     async function refresh() {
       const request = ++latest;
       try {
-        const res = await fetch("/api/outreach?replies=1", { cache: "no-store", signal: controller.signal });
+        const res = await fetch("/api/outreach?activity=1", { cache: "no-store", signal: controller.signal });
         if (!res.ok) throw new Error();
-        const next: OutreachReplies = await res.json();
+        const next: typeof activity = await res.json();
         if (controller.signal.aborted || latest !== request) return;
-        setReplies(prev => JSON.stringify(prev) === JSON.stringify(next) ? prev : next);
+        setActivity(prev => JSON.stringify(prev) === JSON.stringify(next) ? prev : next);
         setState("ready");
       } catch {
         if (!controller.signal.aborted && latest === request) setState("error");
@@ -244,7 +252,7 @@ function useOutreachReplies(sentCount: number) {
     const stop = watchInboxChanges(refresh, 5000);
     return () => { controller.abort(); stop(); };
   }, [sentCount]);
-  return { replies, state: sentCount ? state : "ready" };
+  return { ...activity, state: sentCount ? state : "ready" };
 }
 
 export function OutreachWorkspace() {
@@ -257,6 +265,7 @@ export function OutreachWorkspace() {
   const [running, setRunning] = useState(false);
   const [sort, setSort] = useState<"name" | "traffic">();
   const repliesOnly = statuses.length === 1 && statuses[0] === "replied";
+  const seenOnly = statuses.length === 1 && statuses[0] === "seen";
   const newestFirst = repliesOnly && !sort;
   const [phone, setPhone] = useState("");
   const [openThread, setOpenThread] = useState("");
@@ -297,7 +306,7 @@ export function OutreachWorkspace() {
     ? { ...raw, recipients: raw.recipients.map(item => deliveryView(item, now)) } : raw, [raw, pending, now]);
   const waiting = campaign?.recipients.filter(r => r.sequence?.status === "waiting").length ?? 0;
   const sentCount = campaign?.recipients.filter(r => r.stage === "sent").length ?? 0;
-  const { replies, state: replyState } = useOutreachReplies(sentCount);
+  const { replies, receipts, state: replyState } = useOutreachActivity(sentCount);
   useEffect(() => {
     if (busy || (compose && !running) || !campaign) return;
     const revision = campaign.revision;
@@ -339,7 +348,7 @@ export function OutreachWorkspace() {
   }
   const audienceFields = [...category, ...events, ...(traffic ? ["Has traffic estimate"] : [])];
   const audienceLabel = [...audienceFields, ...statuses.map(status => statusFilters[status])].join(", ");
-  const summaryLabel = repliesOnly ? audienceFields.join(", ") : audienceLabel;
+  const summaryLabel = repliesOnly || seenOnly ? audienceFields.join(", ") : audienceLabel;
   const audienceRows = useMemo(() => {
     const query = quickFilter ? "" : search.trim().toLowerCase();
     const digits = /^[+\d .()-]+$/.test(query) ? query.replace(/\D/g, "") : "";
@@ -351,13 +360,14 @@ export function OutreachWorkspace() {
         [p.name, p.company, ...p.emails, ...(p.events ?? []), ...p.sites.flatMap(s => [s.url, siteLabel(s)])].join(" ").toLowerCase().includes(query)))
     );
   }, [campaign, search, events, traffic, category, quickFilter]);
+  const seenCount = audienceRows.filter(r => matchesStatus(r, ["seen"], replies, receipts)).length;
   const repliedCount = audienceRows.filter(r => hasReplied(r, replies)).length;
   const filtered = useMemo(() => {
     const replyTime = (item: Recipient) => Date.parse(replies[item.attempt?.id ?? ""]?.at) || 0;
-    return audienceRows.filter(r => matchesStatus(r, statuses, replies)).sort((a, b) =>
+    return audienceRows.filter(r => matchesStatus(r, statuses, replies, receipts)).sort((a, b) =>
       (newestFirst ? replyTime(b) - replyTime(a) : sort === "traffic" ? visits(b, category) - visits(a, category) : 0)
       || label(a).localeCompare(label(b)));
-  }, [audienceRows, replies, statuses, newestFirst, sort, category]);
+  }, [audienceRows, replies, receipts, statuses, newestFirst, sort, category]);
   const current = filtered.find(item => item.phone === phone) || filtered[0];
   const hasThreads = filtered.some(item => item.attempt?.conversationId);
   const threadId = current?.attempt?.conversationId;
@@ -404,18 +414,23 @@ export function OutreachWorkspace() {
             <p className={`col-span-2 row-start-2 break-words text-xs sm:col-span-1 sm:text-sm ${muted}`}>
               {summaryLabel && <span title={summaryLabel} className="font-medium text-slate-800 dark:text-neutral-200">
                 {summaryLabel.length > 65 && filterCount > 1 ? `${filterCount} audience filters` : summaryLabel} · </span>}
-              {!repliesOnly && <>
+              {!repliesOnly && !seenOnly && <>
                 {filtered.length} {filtered.length === 1 ? "number" : "numbers"} · {filtered.filter(r => r.stage === "ready").length} ready · {" "}
                 {filtered.some(r => r.stage === "sending") && <span role="status">{filtered.filter(r => r.stage === "sending").length} sending · </span>}
                 {filtered.filter(r => r.stage === "sent").length} sent{sentCount > 0 && " · "}
               </>}
-              {(sentCount > 0 || repliesOnly) && <>
+              {(sentCount > 0 || repliesOnly || seenOnly) && <>
+                <button aria-pressed={seenOnly} title={seenOnly ? "Show all statuses" : "Show confirmed reads of the first WhatsApp message"}
+                  className={`inline-flex items-center rounded px-1.5 py-1 align-middle font-medium transition hover:bg-accent/15 active:bg-accent/25 ${seenOnly ? "bg-accent text-accent-fg hover:brightness-95 hover:bg-accent" : "text-slate-900 dark:text-white"}`}
+                  onClick={() => { setSort(undefined); changeAudience({ statuses: seenOnly ? [] : ["seen"] }); }}>
+                  {replyState === "ready" ? seenCount + " seen" : "Seen"}
+                </button> · {" "}
                 <button aria-pressed={repliesOnly} title={repliesOnly ? "Show all statuses" : "Show replies in this audience, newest first"}
                   className={`inline-flex items-center gap-1 rounded px-1.5 py-1 align-middle font-medium transition hover:bg-accent/15 active:bg-accent/25 ${repliesOnly ? "bg-accent text-accent-fg hover:brightness-95 hover:bg-accent" : "text-slate-900 dark:text-white"}`}
                   onClick={() => { setSort(undefined); changeAudience({ statuses: repliesOnly ? [] : ["replied"] }); }}>
                   <ReplyIcon className="h-3.5 w-3.5" />{replyState === "loading" ? "Checking replies…" : replyState === "error" ? "Replies" : repliedCount + " replied"}
                 </button>
-                {replyState === "error" && <span role="status"> Replies may be out of date. Retrying…</span>}
+                {replyState === "error" && <span role="status"> Receipts and replies may be out of date. Retrying…</span>}
               </>}
             </p>
             <button className={`${primary} col-start-2 row-start-1 sm:row-span-2`} onClick={() => setCompose(true)} disabled={busy}>
@@ -445,7 +460,7 @@ export function OutreachWorkspace() {
                   reset={() => changeAudience({ events: [] })} />}
                 <FilterChoices title="Campaign status" selected={statuses} focusFirst={!categories.length && !category.length}
                   choices={(Object.keys(statusFilters) as StatusFilter[]).map(status =>
-                    [status, statusFilters[status], campaign.recipients.filter(r => matchesStatus(r, [status], replies)).length])}
+                    [status, statusFilters[status], campaign.recipients.filter(r => matchesStatus(r, [status], replies, receipts)).length])}
                   toggle={value => changeAudience({ statuses: statuses.includes(value as StatusFilter)
                     ? statuses.filter(status => status !== value) : [...statuses, value as StatusFilter] })}
                   reset={() => changeAudience({ statuses: [] })} />
@@ -482,6 +497,7 @@ export function OutreachWorkspace() {
               const active = item.phone === current?.phone;
               const reply = item.attempt && replies[item.attempt.id];
               const replied = hasReplied(item, replies);
+              const receipt = item.attempt && receipts[item.attempt.id];
               const eventNames = eventsFor(item);
               const site = item.people.length === 1 && topSite(item.people[0], category);
               const chatId = item.stage === "sent" && item.attempt?.conversationId;
@@ -509,16 +525,18 @@ export function OutreachWorkspace() {
                   <span className="inline-flex items-center gap-1 rounded-md bg-accent px-2 py-1 text-xs font-semibold text-accent-fg">
                     <ReplyIcon className="h-3.5 w-3.5" />Replied
                   </span>
+                  {receipt === "seen" && <span className={`mt-1 block text-xs ${muted}`}>Seen</span>}
                   {reply && <time dateTime={reply.at} title={new Date(reply.at).toLocaleString()} className={`mt-1 block text-xs ${muted}`}>{listTime(reply.at)}</time>}
-                </> : <><Badge stage={item.stage} />
+                </> : <><Badge stage={item.stage} receipt={receipt} />
                   {item.stage === "sent" && item.sequence && <span className={`mt-1 block max-w-28 text-xs ${muted}`}>{sequenceLabels[item.sequence.status]}</span>}
                 </>}
                 </span>
               </button>;
             })}
             {limit < filtered.length && <button className="workspace-menu-item my-2 w-full" onClick={() => setLimit(n => n + 60)}>Show more contacts</button>}
-            {!current && <div className="p-8 text-center text-sm"><p role="status">{!repliesOnly ? "No contacts match this view."
-              : replyState === "loading" ? "Checking replies…" : replyState === "error" ? "Couldn’t check for replies." : "No replies in this view yet."}</p>
+            {!current && <div className="p-8 text-center text-sm"><p role="status">{!repliesOnly && !seenOnly ? "No contacts match this view."
+              : replyState === "loading" ? "Checking WhatsApp…" : replyState === "error" ? "Couldn’t check WhatsApp."
+              : seenOnly ? "No confirmed reads in this view. Some people may have read receipts off." : "No replies in this view yet."}</p>
               <button className={`mt-4 ${button}`} onClick={clear}>Clear filters</button></div>}
           </div>
         </div>
@@ -547,7 +565,7 @@ export function OutreachWorkspace() {
               <option value="Ecom" />
               {categories.filter(([name]) => name !== "Ecom" && !name.startsWith("Ecom · ")).map(([name]) => <option key={name} value={name} />)}
             </datalist>
-            <Details key={current.stage} item={current} busy={busy} category={category}
+            <Details key={current.stage} receipt={current.attempt && receipts[current.attempt.id]} item={current} busy={busy} category={category}
               stop={() => void save({ action: "stopFollowUps", revision: campaign.revision, phone: current.phone })}
               setCategory={(url, category, storeType) => save({ action: "categories", revision: campaign.revision, sites: [{ url, category, storeType }] })}
               update={(stage, source = "") => void save({ action: "status", revision: campaign.revision, phone: current.phone, stage, source })} />

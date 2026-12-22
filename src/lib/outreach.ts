@@ -48,9 +48,10 @@ export const stageNames: Record<Stage, string> = {
   sent: "Sent", unconfirmed: "Unconfirmed", failed: "Failed",
 };
 
-export const statusFilters = { ...stageNames, waiting: "Waiting for reply", replied: "Replied" };
+export const statusFilters = { ...stageNames, waiting: "Waiting for reply", seen: "Seen", replied: "Replied" };
 // The inbox changes independently of campaign edits. Never persist previews in the campaign.
 export type OutreachReplies = Record<string, { at: string; preview: string }>;
+export type OutreachReceipts = Record<string, "delivered" | "seen">;
 export type StatusFilter = keyof typeof statusFilters;
 export type CategorySelection = string | string[];
 
@@ -69,8 +70,9 @@ export function hasReplied(item: Recipient, replies: OutreachReplies) {
   return item.stage === "sent" && (item.sequence?.status === "replied" || !!(item.attempt && replies[item.attempt.id]));
 }
 
-export function matchesStatus(item: Recipient, filters: StatusFilter[], replies: OutreachReplies = {}) {
+export function matchesStatus(item: Recipient, filters: StatusFilter[], replies: OutreachReplies = {}, receipts: OutreachReceipts = {}) {
   return !filters.length || filters.includes(item.stage) ||
+    (item.stage === "sent" && filters.includes("seen") && receipts[item.attempt?.id ?? ""] === "seen") ||
     (item.stage === "sent" && (hasReplied(item, replies)
       ? filters.includes("replied")
       : item.sequence?.status === "waiting" && filters.includes("waiting")));

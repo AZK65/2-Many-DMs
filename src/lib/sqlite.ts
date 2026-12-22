@@ -26,6 +26,15 @@ export async function configureSqlite(prisma: PrismaClient): Promise<void> {
       await prisma.$queryRawUnsafe(`PRAGMA busy_timeout = ${SQLITE_BUSY_TIMEOUT_MS}`);
       await prisma.$queryRawUnsafe("PRAGMA journal_mode = WAL");
       await prisma.$queryRawUnsafe("PRAGMA foreign_keys = ON");
+      // Existing desktop workspaces can restart without running db push.
+      // Keep this additive upgrade in sync with the PeerReceipt model.
+      await prisma.$executeRawUnsafe(`
+        CREATE TABLE IF NOT EXISTS "PeerReceipt" (
+          "accountId" TEXT NOT NULL, "chat" TEXT NOT NULL, "key" TEXT NOT NULL, "value" TEXT NOT NULL,
+          PRIMARY KEY ("accountId", "chat", "key"),
+          CONSTRAINT "PeerReceipt_accountId_fkey" FOREIGN KEY ("accountId") REFERENCES "Account" ("id")
+            ON DELETE CASCADE ON UPDATE CASCADE
+        )`);
       // Existing installations may have tens of thousands of messages from
       // before these indexes were added to the Prisma schema. Create them at
       // startup as well so chat reads never fall back to a full table scan.

@@ -22,6 +22,7 @@ function members(conversation?: Conversation): Participant[] {
 
 export class XMautrixAdapter implements Adapter {
   onTyping?: Adapter["onTyping"];
+  onPeerReceipt?: Adapter["onPeerReceipt"];
   platform = "x" as const;
   private rpc: MautrixRPC;
   private onMessage?: (message: InboundMessage) => Promise<void>;
@@ -153,6 +154,15 @@ export class XMautrixAdapter implements Adapter {
   }
   private async receive(event: MautrixEvent) {
     if (this.stopped) throw new Error("Connector stopped");
+    if (event.event === "peer_read") {
+      const chat = xBrowserConversationId(event.conversationId || "");
+      const pair = chat.split("-");
+      if (/^\d+-\d+$/.test(chat) && pair.includes(this.userId) && event.actor !== this.userId &&
+          pair.includes(event.actor) && typeof event.through === "string") {
+        this.onPeerReceipt?.({ chat, through: event.through });
+      }
+      return;
+    }
     if (event.event === "connection") {
       this.state = event.ready ? "ready" : "starting";
       if (event.ready && this.unlockState.state === "unlocked") {
@@ -263,6 +273,9 @@ export class XMautrixAdapter implements Adapter {
     await this.onMessage!(message);
     this.savedContacts.set(chat, { name, handle, isGroup, inboxCategory: message.inboxCategory || saved?.inboxCategory || "general" });
     const sequence = String(m.id || "");
+    if (!isGroup && message.direction === "out" && typeof m.id === "string") {
+      this.onPeerReceipt?.({ chat, id, sequence });
+    }
     if (this.unsupportedEvents.get(sequence) === chat) {
       this.unsupportedEvents.delete(sequence);
       if (!this.hasUnsupported(chat)) {
@@ -560,9 +573,10 @@ export class XMautrixAdapter implements Adapter {
     if (this.state !== "ready") throw new MautrixError("not_ready", "prepare");
     this.sendCount++;
     try {
-      const result = await this.rpc.request<{ messageId: string; timestamp: string }>("send", { conversation: xMautrixConversationId(chat), text: body, messageId: randomUUID() });
+      const result = await this.rpc.request<{ messageId: string; timestamp: string; sequenceId?: string }>("send", { conversation: xMautrixConversationId(chat), text: body, messageId: randomUUID() });
       const timestamp = new Date(Number(result.timestamp));
       if (!result.messageId || !Number.isFinite(timestamp.getTime()) || timestamp.getTime() <= 0) throw new MautrixError("missing_receipt", "send", true);
+      if (result.sequenceId) this.onPeerReceipt?.({ chat, id: result.messageId, sequence: result.sequenceId });
       return { messageExternalId: `x:${result.messageId}`, timestamp: timestamp.toISOString() };
     } finally { this.sendCount--; this.scheduleHistory(); }
   }

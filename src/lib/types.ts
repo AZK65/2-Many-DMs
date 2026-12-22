@@ -237,6 +237,7 @@ export interface MessageDTO {
   replySender: string | null;
   // `sending` only exists during the optimistic browser request. Every other
   // state is durable and survives refreshes/restarts.
+  peerStatus?: "delivered" | "seen";
   deliveryStatus?: "sending" | "pending" | "sent" | "unconfirmed" | "failed";
   deliveryError?: string | null;
   // For group messages: who sent it + their tags (so the UI can show them).

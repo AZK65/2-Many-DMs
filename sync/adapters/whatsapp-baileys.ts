@@ -21,6 +21,7 @@ import { downloadWhatsAppMedia, whatsappMediaContent, WhatsAppMediaRecoveryQueue
 import { DurableRecords } from "../retention";
 import { existingAvatar, saveAvatarFromUrl } from "../avatars";
 import { avatarUnavailable } from "../avatar-errors";
+import { linkedAddress } from "../../src/lib/whatsapp-peers";
 import { isGenericDirectIdentity } from "../../src/lib/direct-contact-identity";
 import { nativeMutationId } from "../../src/lib/message-mutations";
 import { drainWhatsAppEvents } from "../whatsapp-event-buffer";
@@ -133,6 +134,7 @@ function quotedMessagePreview(message: any): string {
 
 export class WhatsAppBaileysAdapter implements Adapter {
   onTyping?: Adapter["onTyping"];
+  onPeerReceipt?: Adapter["onPeerReceipt"];
   platform = "whatsapp" as const;
   private sock?: ReturnType<typeof makeWASocket>;
   private state: AdapterStatus["state"] = "starting";
@@ -438,6 +440,11 @@ export class WhatsAppBaileysAdapter implements Adapter {
     });
 
     // Live messages (and our own echoed sends, fromMe).
+    sock.ev.on("messages.update", updates => {
+      if (generation !== this.connectionGeneration || this.stopped) return;
+      for (const { key, update } of updates) this.recordPeerStatus(key, update.status);
+    });
+
     sock.ev.on("messages.upsert", async ({ messages, type, requestId }: any) => {
       if (generation !== this.connectionGeneration || this.stopped) return;
       if (type !== "notify" && type !== "append") return;
@@ -653,11 +660,33 @@ export class WhatsAppBaileysAdapter implements Adapter {
     });
   }
 
+  private recordPeerStatus(key: { fromMe?: boolean | null; remoteJid?: string | null; id?: string | null }, ack?: number | null) {
+    if (!key?.fromMe || !key.remoteJid || !key.id || !this.onPeerReceipt) return;
+    const codes = proto.WebMessageInfo.Status;
+    const status = ack === codes.READ || ack === codes.PLAYED ? "seen" : ack === codes.DELIVERY_ACK ? "delivered" : null;
+    const chat = jidNormalizedUser(key.remoteJid);
+    if (!status || !isIndividual(chat) || this.selfJids.has(chat)) return;
+    const id = key.id;
+    this.onPeerReceipt({ chat, id, status });
+    // A linked-device receipt can name the verified LID while the original
+    // send used the phone JID. Only accept the SDK's own local mapping.
+    if (chat.endsWith("@lid")) {
+      const generation = this.connectionGeneration;
+      const repo = (this.sock as any)?.signalRepository;
+      void repo?.lidMapping?.getPNForLID?.(chat)?.then((jid?: string) => {
+        if (!jid || this.stopped || generation !== this.connectionGeneration) return;
+        const phone = jidNormalizedUser(jid);
+        if (phone.endsWith("@s.whatsapp.net") && !this.selfJids.has(phone)) this.onPeerReceipt?.({ chat: phone, id, status });
+      }).catch(() => {});
+    }
+  }
+
   private async toInbound(msg: any, downloadMedia = true): Promise<InboundMessage | null> {
     const jid: string | undefined = msg.key?.remoteJid;
     if (isSkippable(jid) || (!isIndividual(jid) && !isGroup(jid))) return null;
     const group = isGroup(jid);
     const norm = jidNormalizedUser(jid!);
+    this.recordPeerStatus(msg.key, msg.status);
     const stub = proto.WebMessageInfo.StubType;
     const action = msg.messageStubType === stub.GROUP_PARTICIPANT_ADD ? "add"
       : msg.messageStubType === stub.GROUP_PARTICIPANT_REMOVE ? "remove"
@@ -1369,7 +1398,8 @@ export class WhatsAppBaileysAdapter implements Adapter {
       throw new Error("That number is not registered on WhatsApp.");
     }
     const chatExternalId = jidNormalizedUser(match.jid);
-    const name = this.contacts.get(chatExternalId) || `+${digits}`;
+    const linked = await linkedAddress(path.basename(this.authDir), chatExternalId);
+    const name = this.contacts.get(chatExternalId) || (linked && this.contacts.get(linked)) || `+${digits}`;
 
     const avatarKey = `whatsapp_${chatExternalId}`;
     let avatarUrl = existingAvatar(avatarKey) || undefined;
@@ -1388,6 +1418,7 @@ export class WhatsAppBaileysAdapter implements Adapter {
       externalKey: `whatsapp:${chatExternalId}`,
       name,
       handle: `+${digits}`,
+      ...(linked ? { aliases: [linked] } : {}),
       avatarUrl,
     };
   }
