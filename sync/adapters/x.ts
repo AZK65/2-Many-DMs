@@ -2569,9 +2569,10 @@ export class XAdapter implements Adapter {
     body: string,
     media?: OutboundMedia,
     _mentions?: string[],
-    _replyToExternalId?: string,
+    replyToExternalId?: string,
     context?: OutboundSendContext
   ): Promise<SentMessage> {
+    if (replyToExternalId) throw new Error("Wait for the primary X connector to reconnect before quoting a message.");
     const startedAt = Date.now();
     return this.enqueueOutbound(() => this.performSend(chatExternalId, body, media, context)).then(sent => {
       console.log(`[x] sent ${chatExternalId} in ${Date.now() - startedAt}ms`);

@@ -9,8 +9,8 @@ type Unlockable = Adapter & {
   unlockChat(pin: string): Promise<XUnlockState>;
   sendRequest?: XMautrixAdapter["sendRequest"];
 };
-type BrowserReason = "primary exited" | "startup failed" | "uncertain delivery" | "attachment" |
-  "mention" | "quoted reply" | "legacy request" | "edit" | "delete" | "media recovery" | "manual";
+type BrowserReason = "primary exited" | "startup failed" | "uncertain delivery" |
+  "mention" | "edit" | "delete" | "manual";
 const BROWSER_IDLE_MS = 30_000;
 const STABLE_MS = 120_000;
 
@@ -166,19 +166,18 @@ export class XHybridAdapter implements Adapter {
     if (this.returning) throw new Error("X is reconnecting");
     if (this.switching && this.active === this.primary) await this.switching;
     const request = context?.inboxCategory === "spam";
-    const requiresBrowser = media || mentions?.length || reply;
-    if (this.active === this.primary && request && !requiresBrowser && this.primary.sendRequest) {
-      // Hold ownership from acceptance through the native send receipt. A
-      // thrown error never falls through to a second delivery attempt.
-      const sent = await this.duringSend(() => this.primary.sendRequest!(chat, body));
-      if (sent !== null) return sent;
-    }
     if (this.stopped) throw new Error("X is disconnected");
+    if (this.active === this.primary && request) {
+      if (!this.primary.sendRequest) throw new Error("Update the X connector to reply to message requests.");
+      // The same native connector owns validation, acceptance, upload and
+      // dispatch. Even a failed preparation must never replay in the browser.
+      return this.duringSend(() => this.primary.sendRequest!(chat, body, media, mentions, reply));
+    }
     const send = () => this.duringSend(() => this.active.send(chat, body, media, mentions, reply, context));
-    if (this.active === this.primary && !request && !requiresBrowser) return send();
+    if (this.active === this.primary && (!mentions?.length || media || reply)) return send();
+    if (reply) throw new Error("Wait for the primary X connector to reconnect before quoting a message.");
     return this.browserAction(async () => {
-      if (this.active === this.primary)
-        await this.useBrowser(chat, media ? "attachment" : mentions?.length ? "mention" : reply ? "quoted reply" : "legacy request");
+      if (this.active === this.primary) await this.useBrowser(chat, "mention");
       if (this.stopped) throw new Error("X is disconnected");
       return send();
     });
@@ -201,7 +200,8 @@ export class XHybridAdapter implements Adapter {
     catch (error) {
       // No retry here, even for network failures. The worker keeps ambiguous
       // delivery visible so the user can inspect X before another send.
-      if (error instanceof MautrixError && error.uncertain) this.fallbackPending = "uncertain delivery";
+      if (error instanceof MautrixError && error.uncertain && this.active === this.primary && this.primary.getStatus().state !== "ready")
+        this.fallbackPending = "uncertain delivery";
       throw error;
     } finally {
       this.sending--;
@@ -240,15 +240,12 @@ export class XHybridAdapter implements Adapter {
     });
   }
   async recoverMedia(...args: Parameters<NonNullable<Adapter["recoverMedia"]>>) {
-    // The durable archive retries old missing files automatically. That must
-    // never shut down a healthy live connector just to launch the browser.
-    // Mautrix downloads attachments as history arrives; unresolved files stay
-    // queued, and an explicit recovery can still use the browser fallback.
-    if (this.active === this.primary && args[2]?.automatic && !this.primary.recoverMedia)
-      throw new Error("Attachment recovery deferred while the live X connector is active");
-    if (this.active === this.primary && this.active.recoverMedia) return this.active.recoverMedia(...args);
+    // Even a manual retry must leave the primary socket in place.
+    if (this.active === this.primary) {
+      if (!this.active.recoverMedia) throw new Error("Attachment recovery deferred until the X connector is updated.");
+      return this.active.recoverMedia(...args);
+    }
     return this.browserAction(async () => {
-      if (!this.active.recoverMedia) await this.useBrowser(undefined, "media recovery");
       if (this.stopped || !this.active.recoverMedia) throw new Error("Attachment recovery is unavailable");
       await this.active.recoverMedia(...args);
     });

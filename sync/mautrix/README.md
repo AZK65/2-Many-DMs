@@ -53,19 +53,28 @@ the private checkpoint. They hold only the affected chat's history for a paced
 retry; unrelated inbox messages continue. The connector does not fabricate their
 contents or claim that affected history is complete.
 
-For a plain text reply to a one-to-one request, the connector first asks X
-to accept the request for the signed-in account. Preparation contains no
-message text. An accepted chat with encryption available uses the live
-connection for the reply and subsequent messages. Rebuild the bridge with
-`npm run x:build` and restart sync to enable this on an existing installation.
+Rebuild with `npm run x:build` and restart sync to enable native attachments,
+quoted replies and request replies. On an unlocked account, use Reply on a
+verified message in the same chat. You can include one photo, GIF or video
+(up to 25 MB or the workspace limit) with an optional caption. The bridge
+uploads it through XChat before sending. An upload failure stops the send.
 
-Older builds, group requests, and requests requiring X's own editor use the
-saved browser. When a send starts the browser, it opens the requested chat
-first and loads the inboxes after the send attempt. Attachments, mentions,
-quoted replies and explicit edit/delete operations also use the browser.
-Only one connector runs at a time. An unconfirmed send is never replayed:
-the CRM retains its existing “delivery unknown” review flow. Browser fallback
-can still require its own Chat PIN if that saved browser is locked.
+For direct and group requests, the connector verifies the account or group
+membership before accepting. Preparation contains no text, file or quote.
+An encrypted conversation must be available for the reply. If X cannot
+confirm it, use X to check the request. A reply can fail after acceptance.
+
+Manual attachment retries join an existing download or check one XChat
+history window for the exact message without moving the history cursor.
+If the sequence is unknown and the message is outside the latest window,
+the file may have to wait for background restoration.
+
+These operations stay on Mautrix while it is active. Older bridges must be
+updated for rich sends. The browser remains available for connector failures,
+standalone tagged mentions, edits and deletions.
+Only one connector runs at a time. A quote cannot be sent as plain text
+during a switch. The CRM leaves unconfirmed sends for delivery review and
+does not replay them. A locked browser may require its own Chat PIN.
 
 This beta does not yet provide complete feature parity: incoming reactions,
 remote edits/deletions, multi-attachment messages beyond the first attachment,

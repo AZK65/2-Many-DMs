@@ -40,6 +40,8 @@ type request struct {
 	InboxCursor       *payload.XChatCursor      `json:"inboxCursor"`
 	Text              string                    `json:"text"`
 	MessageID         string                    `json:"messageId"`
+	Media             *outgoingMedia            `json:"media"`
+	Reply             *outgoingReply            `json:"reply"`
 	MediaHash         string                    `json:"mediaHash"`
 	KeyVersion        string                    `json:"keyVersion"`
 	AttachmentKeyInfo *crypto.AttachmentKeyInfo `json:"attachmentKeyInfo"`
@@ -81,6 +83,18 @@ func historyEvents(conversation string, encoded []string) ([]*payload.MessageEve
 	}
 	sort.SliceStable(events, func(i, j int) bool { return newer(*events[j].SequenceId, *events[i].SequenceId) })
 	return events, nil
+}
+
+// A manual attachment refresh uses the same native identity as event().
+// Never replay the surrounding page when only one file was requested.
+func matchesHistoryTarget(evt *payload.MessageEvent, target string) bool {
+	if target == "" {
+		return true
+	}
+	if evt.MessageId != nil && *evt.MessageId != "" {
+		return *evt.MessageId == target
+	}
+	return evt.SequenceId != nil && *evt.SequenceId == target
 }
 
 type boundedBuffer struct{ bytes.Buffer }
@@ -344,7 +358,7 @@ func (b *bridge) handle(r request) {
 		profile, err = b.client.LoadMessagesPage(ctx)
 		if err == nil {
 			b.client.SetCurrentUserID(profile.ID)
-			result = map[string]any{"userId": profile.ID, "name": profile.Name, "handle": profile.ScreenName}
+			result = map[string]any{"userId": profile.ID, "name": profile.Name, "handle": profile.ScreenName, "nativeSendVersion": 1}
 		}
 	case "unlock":
 		b.lifecycle.Lock()
@@ -388,7 +402,7 @@ func (b *bridge) handle(r request) {
 		}
 		result, err = b.requestInbox(ctx, r)
 	case "prepareRequest":
-		if !b.ready.Load() || r.Text != "" || r.MessageID != "" {
+		if !b.ready.Load() || r.Text != "" || r.MessageID != "" || r.Media != nil || r.Reply != nil {
 			b.fail(r.ID, "not_ready", r.Method, false)
 			return
 		}
@@ -478,7 +492,7 @@ func (b *bridge) handle(r request) {
 			}
 			if err == nil {
 				for _, evt := range events {
-					if evt.Detail != nil && evt.Detail.ConversationKeyChangeEvent != nil {
+					if !matchesHistoryTarget(evt, r.MessageID) || (evt.Detail != nil && evt.Detail.ConversationKeyChangeEvent != nil) {
 						continue
 					}
 					if err = processor.ProcessMessage(historyCtx, &payload.Message{MessageEvent: evt}); err != nil {
@@ -490,29 +504,12 @@ func (b *bridge) handle(r request) {
 				result = map[string]any{"cursor": next, "hasMore": data.Data.GetConversationPage.HasMore, "count": len(data.Data.GetConversationPage.EncodedMessageEvents)}
 			}
 		}
-	case "send":
+	case "send", "sendRich":
 		if !b.ready.Load() {
 			b.fail(r.ID, "not_ready", r.Method, false)
 			return
 		}
-		// Preparatory key retrieval is definitely pre-send. Once Send is invoked,
-		// all unconfirmed errors are uncertain and must NEVER trigger a resend.
-		err = b.client.RefreshConversationKeys(ctx, r.Conversation)
-		if err == nil {
-			uncertain = true
-			var sent *response.SendMessageMutationResponse
-			sent, err = b.client.SendEncryptedMessage(ctx, twittermeow.SendEncryptedMessageOpts{ConversationID: r.Conversation, MessageID: r.MessageID, Text: r.Text})
-			if err == nil {
-				var evt *payload.MessageEvent
-				evt, err = twittermeow.DecodeSendMessageMutationMessageEvent(sent.Data.XChatSendCreateMessageEvent.EncodedMessageEvent)
-				if err == nil && evt.MessageId != nil && evt.CreatedAtMsec != nil {
-					result = map[string]any{"messageId": *evt.MessageId, "timestamp": *evt.CreatedAtMsec, "sequenceId": evt.SequenceId}
-					uncertain = false
-				} else if err == nil {
-					err = errors.New("missing X send receipt")
-				}
-			}
-		}
+		result, uncertain, err = dispatchMessage(ctx, b.client, r, "public/media")
 	case "media":
 		if !b.ready.Load() || r.Conversation == "" || r.MediaHash == "" || strings.ContainsAny(r.Conversation+r.MediaHash, "/?#") {
 			b.fail(r.ID, "invalid_media", "media", false)

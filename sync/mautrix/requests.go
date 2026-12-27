@@ -20,30 +20,97 @@ import (
 )
 
 var directRequestID = regexp.MustCompile(`^[1-9][0-9]*:[1-9][0-9]*$`)
+var groupRequestID = regexp.MustCompile(`^g[1-9][0-9]{0,19}$`)
 
 type requestAcceptor interface {
 	GetCurrentUserID() string
 	AcceptConversation(context.Context, string) error
 	RefreshConversationKeys(context.Context, string) error
+	GetConversationData(context.Context, *payload.GetInboxPageConversationDataQueryVariables) (*response.GetInboxPageConversationDataResponse, error)
 }
 
-// This RPC never takes a message body or dispatches a DM. The parent can
-// choose the native browser before sending if this chat needs X's own UI.
+func requestEvidence(ctx context.Context, client requestAcceptor, conversation string) (response.XChatInboxItem, error) {
+	data, err := client.GetConversationData(ctx, payload.NewInboxPageConversationDataQueryVariables(conversation, true))
+	if err != nil {
+		return response.XChatInboxItem{}, err
+	}
+	if data == nil || len(data.Errors) != 0 {
+		return response.XChatInboxItem{}, response.ErrConversationDataMissing
+	}
+	item, err := data.Item(conversation)
+	if err != nil || item.ConversationUnavailable || item.ConversationDetail.ConversationID != conversation {
+		return response.XChatInboxItem{}, response.ErrConversationDataMissing
+	}
+	return item, nil
+}
+
+func groupMember(detail response.XChatConversationDetail, self string) bool {
+	hasSelf := func(users []response.XChatUserResult) bool {
+		for _, user := range users {
+			if user.RestID == self || (user.Result != nil && user.Result.RestID == self) {
+				return true
+			}
+		}
+		return false
+	}
+	return self != "" && !hasSelf(detail.GroupRemovedUsers) &&
+		(hasSelf(detail.GroupMembersResults) || hasSelf(detail.ParticipantsResults) || hasSelf(detail.GroupAdminsResults))
+}
+
+// A 279 can mean already accepted or missing. Require affirmative trust
+// from the latest tagged event for this exact conversation before sending.
+func alreadyTrusted(item response.XChatInboxItem, conversation string) bool {
+	encoded := append([]string{}, item.LatestMessageEvents...)
+	encoded = append(encoded, item.EncodedMessageEvents...)
+	encoded = append(encoded, item.LatestConversationKeyChangeEvents...)
+	if item.LatestNotifiableMessageCreateEvent != "" {
+		encoded = append(encoded, item.LatestNotifiableMessageCreateEvent)
+	}
+	events, err := historyEvents(conversation, encoded)
+	if err != nil {
+		return false
+	}
+	for i := len(events) - 1; i >= 0; i-- {
+		if trusted := events[i].IsTrusted; trusted != nil {
+			return *trusted
+		}
+	}
+	return false
+}
+
+// This RPC never takes a message body or dispatches a DM.
 func prepareRequest(ctx context.Context, client requestAcceptor, keys *memoryKeys, conversation string) (bool, error) {
 	left, right, _ := strings.Cut(conversation, ":")
 	self := client.GetCurrentUserID()
-	if !directRequestID.MatchString(conversation) || left == right || (self != left && self != right) {
+	restID := left + "-" + right
+	group := groupRequestID.MatchString(conversation)
+	if group {
+		item, err := requestEvidence(ctx, client, conversation)
+		if err != nil {
+			return false, err
+		}
+		if !groupMember(item.ConversationDetail, self) {
+			return false, errors.New("unverified group request")
+		}
+		restID = conversation[1:]
+	} else if !directRequestID.MatchString(conversation) || left == right || (self != left && self != right) {
 		return false, errors.New("invalid direct request identity")
 	}
 	// The upstream accept operation takes a REST ID. Encrypted sends and
 	// key refreshes continue to use the original XChat conversation ID.
-	err := client.AcceptConversation(ctx, left+"-"+right)
+	err := client.AcceptConversation(ctx, restID)
 	if errors.Is(err, twittermeow.ErrConversationDoesntExist) {
-		// X also returns 279 when another device has already accepted.
-		// Let the browser check the actual prompt instead of guessing.
-		return false, nil
-	}
-	if err != nil {
+		item, checkErr := requestEvidence(ctx, client, conversation)
+		if errors.Is(checkErr, response.ErrConversationDataMissing) {
+			return false, nil
+		}
+		if checkErr != nil {
+			return false, checkErr
+		}
+		if (group && !groupMember(item.ConversationDetail, self)) || !alreadyTrusted(item, conversation) {
+			return false, nil
+		}
+	} else if err != nil {
 		return false, err
 	}
 	// The normal send RPC always refreshes keys. Only probe here if the

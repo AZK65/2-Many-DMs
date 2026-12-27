@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import fs from "node:fs";
@@ -5,6 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import { XMautrixAdapter } from "./adapters/x-mautrix";
 import { XHybridAdapter } from "./adapters/x-hybrid";
+import { MEDIA_DIR } from "./media";
+import type { lookupXQuote } from "./x-native-send";
 import { XPinMemory } from "./x-pin-memory";
 import { ConnectorOperations } from "./connector-operations";
 import { ConnectorResync } from "./connector-resync";
@@ -75,7 +78,7 @@ test("a rejected PIN never starts inbox history or confirms a live connection", 
   assert.equal(adapter.getStatus().state, "disconnected");
 });
 
-async function fixture(t: any, custom?: (method: string, args: any) => Promise<any>, requests?: (args: any) => Promise<any>, browserFactory?: () => ReturnType<typeof fakeConnector>) {
+async function fixture(t: any, custom?: (method: string, args: any) => Promise<any>, requests?: (args: any) => Promise<any>, browserFactory?: () => ReturnType<typeof fakeConnector>, lookupQuote?: typeof lookupXQuote, nativeSendVersion=1) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "mautrix-test-"));
   const checkpoint = path.join(directory, "checkpoint.json");
   const messages: InboundMessage[] = [];
@@ -83,14 +86,14 @@ async function fixture(t: any, custom?: (method: string, args: any) => Promise<a
   let emit!: (event: MautrixEvent) => Promise<void>;
   const rpc: MautrixRPC = { request: async <T>(method: string, args?: any) => {
     calls.push({ method, args });
-    if (method === "start") return { userId: "100" } as T;
+    if (method === "start") return { userId: "100", nativeSendVersion } as T;
     if (method === "requests") return requests ? requests(args) : { cursor: "", hasMore: false, count: 0, total: 0 } as T;
     if (method === "unlock") return { ready: true } as T;
     if (method === "inbox") return { maxSequence: "500", cursor: { pull_finished: true } } as T;
     if (custom) return custom(method, args);
     throw new Error(`Unexpected ${method}`);
   }, stop: async () => {} };
-  const adapter = new XMautrixAdapter({ accountId: "fixture", session: { authToken: "synthetic", ct0: "synthetic" }, checkpoint, rpcFactory: event => { emit = event; return rpc; } });
+  const adapter = new XMautrixAdapter({ accountId: "fixture", session: { authToken: "synthetic", ct0: "synthetic" }, checkpoint, lookupQuote, rpcFactory: event => { emit = event; return rpc; } });
   const hybrid = new XHybridAdapter({ accountId: "fixture", primary: adapter,
     browserFactory: browserFactory || (() => assert.fail("unexpected browser fallback")) });
   t.after(async () => { await hybrid.stop(); fs.rmSync(directory, { recursive: true, force: true }); });
@@ -285,6 +288,46 @@ test("photo downloads do not delay live message storage or sends", async t => {
   media.reject(new Error("Synthetic missing file"));
 });
 
+test("manual X media repair joins a download, then targets one exact sequence after failure", async t => {
+  const id = randomUUID();
+  const file = path.join(MEDIA_DIR, "x_fixture_" + id + ".png");
+  t.after(() => fs.rmSync(file, { force: true }));
+  const photo = { event: "message", nativeId: id, historical: true, message: { id: "9007199254740995", conversation_id: "100:200",
+    time: "1790000000000", message_data: { sender_id: "200", attachment: { photo: { media_hash_key: "fixture" } } } } };
+  const first = deferred<any>();
+  let downloads = 0;
+  let replay!: () => Promise<void>;
+  const f = await fixture(t, async (method, args) => {
+    if (method === "history") {
+      assert.deepEqual(args, { conversation: "100:200", messageId: id, cursor: "9007199254740996" });
+      await replay();
+      return { hasMore: true, cursor: "55" };
+    }
+    assert.equal(method, "media");
+    return ++downloads === 1 ? first.promise : { data: "YWJj", mime: "image/png" };
+  });
+  replay = () => f.emit(photo);
+  await replay();
+  const pending = f.hybrid.recoverMedia("100-200", "x:" + id);
+  first.reject(new Error("fixture timeout"));
+  await assert.rejects(pending, /fixture timeout/);
+  await assert.rejects(f.hybrid.recoverMedia("200-300", "x:" + id), /verified/);
+  await assert.rejects(f.hybrid.recoverMedia("100-300", "x:" + id, { automatic: true }), /deferred/);
+  await f.hybrid.recoverMedia("100-200", "x:" + id);
+  assert.equal(downloads, 2);
+  assert.equal(f.calls.filter(c => c.method === "history").length, 1);
+  assert.equal(f.messages.at(-1)?.media?.url, "/media/" + path.basename(file));
+  assert.equal(fs.readFileSync(file, "utf8"), "abc");
+  assert.equal(f.calls.some(c => c.method.startsWith("send") || c.method === "prepareRequest"), false);
+});
+
+test("manual X media repair cannot report success on an unrelated history page", async t => {
+  const f = await fixture(t, async () => ({ hasMore: false }));
+  await assert.rejects(f.hybrid.recoverMedia("100-200", "x:" + randomUUID()), /did not return/);
+  assert.equal(f.calls.filter(c => c.method === "history").length, 1);
+  assert.equal(f.hybrid.getStatus().state, "ready");
+});
+
 test("recent history continues promptly while older pages use a slower bounded pace", async t => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_790_000_000_000 });
   let cursor = 800;
@@ -398,7 +441,7 @@ test("browser-only work returns to a fresh live connector after idle, preserving
   adapter.onTyping = () => order.push("typing");
   adapter.onPeerReceipt = () => order.push("receipt");
   await adapter.start(async () => {});
-  await adapter.send("100-200", "Quote", undefined, undefined, "x:original");
+  await adapter.send("100-200", "Mention", undefined, ["200"]);
   t.mock.timers.tick(29_999);
   assert.equal(adapter.primaryRecoveryDue(), false);
   t.mock.timers.tick(1);
@@ -556,30 +599,95 @@ test("shutdown while checking Keychain does not open a new X session", async () 
   assert.equal(adapter.primaryRecoveryDue(), false);
 });
 
-test("a legacy connector without request support uses browser acceptance before any primary send", async t => {
-  const order: string[] = [];
-  const context = { inboxCategory: "spam" as const };
-  const receipt = { messageExternalId: "x:accepted-request", timestamp: "2026-12-01T12:00:00.000Z" };
-  const adapter = new XHybridAdapter({ accountId: "fixture", primary: fakeConnector({
-    send: async () => { order.push("primary send"); throw new Error("Request must be accepted first"); },
-    stop: async () => { order.push("primary stopped"); },
-  }), browserFactory: () => fakeConnector({
-    start: async () => { order.push("browser started"); },
-    send: async (...args: unknown[]) => {
-      assert.deepEqual(args, ["100-200", "Request reply", undefined, undefined, undefined, context]);
-      order.push("browser request send");
-      return receipt;
-    },
-  }) });
+test("missing native request support never sends or launches a browser", async t => {
+  const adapter = new XHybridAdapter({ accountId: "fixture", primary: fakeConnector({ send: () => assert.fail("unexpected send") }),
+    browserFactory: () => assert.fail("unexpected browser") });
   t.after(() => adapter.stop());
   await adapter.start(async () => {});
-  assert.deepEqual(await adapter.send("100-200", "Request reply", undefined, undefined, undefined, context), receipt);
-  assert.deepEqual(order, ["primary stopped", "browser started", "browser request send"]);
+  await assert.rejects(adapter.send("100-200", "Request", undefined, undefined, undefined, { inboxCategory: "spam" }), /Update the X connector/);
 });
 
 const pendingRequest = { inboxCategory: "spam" as const };
 const sendRequest = (adapter: XHybridAdapter, body: string) =>
   adapter.send("100-200", body, undefined, undefined, undefined, pendingRequest);
+
+const quotedId = "7e4b0301-e057-4646-a608-7596e2d62bdc";
+const quoteFixture: typeof lookupXQuote = async (account, chat, key) =>
+  account === "fixture" && ["100-200", "g123"].includes(chat) && key === "x:" + quotedId
+    ? { body: "Original", direction: "in", mediaType: null, conversation: { contact: { name: "Alex" } },
+        senderContact: { name: "Sam", externalKey: "x:user:300" } }
+    : null;
+
+test("native quote keeps UUID, exact decimal sequence and sender and resolves the incoming echo", async t => {
+  const f = await fixture(t, async (method, args) => {
+    assert.equal(method, "sendRich");
+    return { messageId: args.messageId, timestamp: "1790000001000", sequenceId: "9007199254740999" };
+  }, undefined, undefined, quoteFixture);
+  const sequence = "9007199254740993";
+  await f.emit({ event: "message", nativeId: quotedId, message: { id: sequence, conversation_id: "100:200",
+    time: "1790000000000", message_data: { sender_id: "200", text: "Original" } } });
+  await f.hybrid.send("100-200", "Reply", undefined, [], "x:" + quotedId);
+  const send = f.calls.find(c => c.method === "sendRich")!;
+  assert.deepEqual(send.args.reply, { id: quotedId, sequence, text: "Original", sender: "200", name: "Alex" });
+  await f.emit({ event: "message", nativeId: send.args.messageId, message: { id: "9007199254740999", conversation_id: "100:200",
+    time: "1790000001000", message_data: { sender_id: "100", text: "Reply", reply_data: { id: sequence, text: "Original" } } } });
+  assert.equal(f.messages.at(-1)?.replyToExternalKey, "x:" + quotedId);
+  assert.equal(f.hybrid.getStatus().sync?.xNativeReplies, true);
+});
+
+test("attachment-only send and quoted group request each use a single native dispatch while history is busy", async t => {
+  const history = deferred<any>();
+  const f = await fixture(t, async (method, args) => {
+    if (method === "history") return history.promise;
+    if (method === "prepareRequest") return { conversation: args.conversation, ready: true };
+    assert.equal(method, "sendRich");
+    return { messageId: args.messageId, timestamp: "1790000001000" };
+  }, undefined, undefined, quoteFixture);
+  const pending = f.adapter.restoreNext();
+  fs.mkdirSync(MEDIA_DIR, { recursive: true });
+  const file = "x-send-fixture-" + process.pid + ".png";
+  const media = { type: "image" as const, path: path.join(MEDIA_DIR, file), name: "sample.png" };
+  fs.writeFileSync(media.path, Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64"), { flag: "wx" });
+  t.after(() => fs.rmSync(media.path, { force: true }));
+  await f.hybrid.send("100-200", "", media);
+  await f.hybrid.send("g123", "Caption", media, [], "x:" + quotedId, pendingRequest);
+  const actions = f.calls.filter(c => ["prepareRequest", "send", "sendRich"].includes(c.method));
+  assert.deepEqual(actions.map(c => c.method), ["sendRich", "prepareRequest", "sendRich"]);
+  assert.deepEqual(actions[1].args, { conversation: "g123" });
+  assert.equal(actions[2].args.reply.sender, "300");
+  assert.equal(actions[2].args.reply.name, "Sam");
+  assert.deepEqual(actions[2].args.media, { type: "image", name: "sample.png", file });
+  assert.equal(actions[2].args.text, "Caption");
+  assert.equal(f.hybrid.getStatus().detail, "X Chat · Mautrix connector");
+  history.resolve({ hasMore: false, count: 0 });
+  await pending;
+});
+
+test("missing or unrelated quote, old bridge and out-of-workspace upload fail before acceptance", async t => {
+  const f = await fixture(t, async () => assert.fail("unexpected dispatch"), undefined, undefined, quoteFixture);
+  for (const key of ["x:preview:123", "x:pending:123", "telegram:123", "x:" + quotedId]) {
+    await assert.rejects(f.hybrid.send("100-300", "Body", undefined, [], key, pendingRequest), /unavailable/);
+  }
+  await assert.rejects(f.hybrid.send("100-200", "Body", { type: "image", path: "/outside/file.png", name: "photo.png" },
+    [], undefined, pendingRequest), /workspace/);
+  assert.equal(f.calls.some(c => ["send", "prepareRequest", "sendRich"].includes(c.method)), false);
+  const old = await fixture(t, undefined, undefined, undefined, quoteFixture, 0);
+  await assert.rejects(old.hybrid.send("100-200", "Body", undefined, [], "x:" + quotedId), /Rebuild/);
+  assert.equal(old.hybrid.getStatus().sync?.xNativeReplies, false);
+});
+
+test("a mismatched rich receipt cannot confirm, retry or replace a healthy connector", async t => {
+  const f = await fixture(t, async () => ({ messageId: "different", timestamp: "1790000001000" }), undefined, undefined, quoteFixture);
+  await assert.rejects(f.hybrid.send("100-200", "Only once", undefined, [], "x:" + quotedId), /waiting for X acceptance/);
+  assert.equal(f.calls.filter(c => c.method === "sendRich").length, 1);
+  assert.equal(f.hybrid.getStatus().detail, "X Chat · Mautrix connector");
+});
+
+test("a connector switch cannot silently post a quote as plain text", async () => {
+  const { XAdapter } = await import("./adapters/x");
+  const browser = new XAdapter();
+  await assert.rejects(browser.send("100-200", "Reply", undefined, [], "x:123"), /before quoting/);
+});
 
 test("direct reply accepts once and sends on the live connection while older history is blocked", async t => {
   const history = deferred<any>();
@@ -623,7 +731,7 @@ test("invalid identity, cooldown or uncertain acceptance never dispatch a body",
   }
 });
 
-test("only explicit pre-send fallback hands request text to the browser", async t => {
+test("unverified and unsupported requests never dispatch on either transport", async t => {
   for (const legacy of [true, false]) {
     let sends = 0;
     const { hybrid, calls } = await fixture(t, async method => {
@@ -631,8 +739,8 @@ test("only explicit pre-send fallback hands request text to the browser", async 
       if (legacy) throw new MautrixError("unsupported", method);
       return { conversation: "100:200", ready: false };
     }, undefined, () => fakeConnector({ send: async () => { sends++; return { messageExternalId: "x:browser" }; } }));
-    assert.equal((await sendRequest(hybrid, "Request")).messageExternalId, "x:browser");
-    assert.equal(sends, 1);
+    await assert.rejects(sendRequest(hybrid, "Request"), /preparing message failed|encrypted chat/);
+    assert.equal(sends, 0);
     assert.equal(calls.some(c => c.method === "send"), false);
   }
 });
@@ -643,7 +751,7 @@ test("missing request receipt never causes an automatic browser resend", async t
     undefined, () => fakeConnector({ send: async () => { browserSends++; } }));
   const { hybrid } = f;
   await assert.rejects(sendRequest(hybrid, "Only once"), /waiting for X acceptance failed/);
-  await hybrid.useBrowser();
+  assert.equal(hybrid.getStatus().detail, "X Chat · Mautrix connector");
   assert.equal(f.calls.filter(c => c.method === "send").length, 1);
   assert.equal(browserSends, 0);
   await hybrid.stop();
@@ -661,7 +769,8 @@ test("accepted chats keep the primary connector and request setup failures do no
   await adapter.start(async () => {});
   await adapter.send("100-200", "Accepted chat", undefined, undefined, undefined, { inboxCategory: "general" });
   assert.equal(browserStarts, 0);
-  await assert.rejects(adapter.send("100-300", "Request reply", undefined, undefined, undefined, { inboxCategory: "spam" }), /Browser unavailable/);
+  await assert.rejects(adapter.send("100-300", "Request reply", undefined, undefined, undefined, { inboxCategory: "spam" }), /Update the X connector/);
+  assert.equal(browserStarts, 0);
   assert.equal(primarySends, 1);
   assert.equal(browserSends, 0);
 });
@@ -673,7 +782,7 @@ test("direct Mautrix request sends fail before dispatch with a definite prepare 
   assert.equal(f.calls.filter(call => call.method === "send").length, 0);
 });
 
-test("automatic attachment recovery never replaces a healthy live connector", async () => {
+test("neither manual nor automatic attachment recovery replaces an older live connector", async () => {
   let stopped = 0, browsers = 0, recovered = 0;
   const adapter = new XHybridAdapter({ accountId: "fixture", primary: fakeConnector({ stop: async () => { stopped++; } }),
     browserFactory: () => { browsers++; return fakeConnector({ recoverMedia: async () => { recovered++; } }); } });
@@ -681,8 +790,8 @@ test("automatic attachment recovery never replaces a healthy live connector", as
   await assert.rejects(adapter.recoverMedia("100-200", "x:file", { automatic: true }), /deferred/);
   assert.equal(stopped, 0); assert.equal(browsers, 0);
   assert.equal((await adapter.send("100-200", "Text remains live")).messageExternalId, "x:confirmed");
-  await adapter.recoverMedia("100-200", "x:file", { automatic: false });
-  assert.equal(stopped, 1); assert.equal(browsers, 1); assert.equal(recovered, 1);
+  await assert.rejects(adapter.recoverMedia("100-200", "x:file", { automatic: false }), /deferred/);
+  assert.equal(stopped, 0); assert.equal(browsers, 0); assert.equal(recovered, 0);
   await adapter.stop();
 });
 

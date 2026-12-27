@@ -10,13 +10,18 @@ import (
 	"go.mau.fi/mautrix-twitter/pkg/twittermeow"
 	"go.mau.fi/mautrix-twitter/pkg/twittermeow/crypto"
 	"go.mau.fi/mautrix-twitter/pkg/twittermeow/data/payload"
+	"go.mau.fi/mautrix-twitter/pkg/twittermeow/data/response"
 )
 
 type acceptFixture struct {
 	accepted, refreshed string
 	failure             error
+	evidence            *response.GetInboxPageConversationDataResponse
 }
 
+func (f *acceptFixture) GetConversationData(context.Context, *payload.GetInboxPageConversationDataQueryVariables) (*response.GetInboxPageConversationDataResponse, error) {
+	return f.evidence, nil
+}
 func (f *acceptFixture) GetCurrentUserID() string { return "100" }
 func (f *acceptFixture) AcceptConversation(_ context.Context, id string) error {
 	f.accepted = id
@@ -27,7 +32,7 @@ func (f *acceptFixture) RefreshConversationKeys(_ context.Context, id string) er
 	return nil
 }
 
-func TestPrepareRequestRejectsOtherAccountsAndGroupsBeforeAccept(t *testing.T) {
+func TestPrepareRequestRejectsOtherAccountsAndUnverifiedGroupsBeforeAccept(t *testing.T) {
 	for _, id := range []string{"", "200:300", "100:100", "100:20/0", "100:200:300", "g100", "100-200"} {
 		f := &acceptFixture{}
 		if ok, err := prepareRequest(t.Context(), f, newKeys(), id); ok || err == nil || f.accepted != "" {
@@ -46,7 +51,7 @@ func TestPrepareRequestUsesExactPeerAndRequiresEncryption(t *testing.T) {
 		t.Fatal("existing conversation should use direct acceptance", err)
 	}
 	if ok, err := prepareRequest(ctx, f, keys, "100:300"); ok || err != nil || f.accepted != "100-300" || f.refreshed != "100:300" {
-		t.Fatal("missing keys should select browser before dispatch", err)
+		t.Fatal("missing keys must prevent dispatch", err)
 	}
 }
 

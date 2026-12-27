@@ -8,6 +8,8 @@ import { MautrixError, MautrixProcess, type MautrixRPC, type MautrixEvent } from
 import { xBrowserConversationId, xMautrixConversationId } from "../x-mautrix-pilot";
 import { saveMedia, extFromMime } from "../media";
 import { isXPlaceholderIdentity, xProfileAvatar } from "../x-contact-identity";
+import { xQuoteId } from "../../src/lib/x-quote";
+import { XQuoteIndex, stagedXMedia, type lookupXQuote } from "../x-native-send";
 
 type Job = { cursor: string; recent: boolean; retryAt?: number; attempts?: number; lastMessageAt?: number };
 type InboxResult = { cursor?: { cursor_id?: string; graph_snapshot_id?: string; pull_finished?: boolean }; maxSequence?: string; messageCursor?: { max_local_sequence_id?: string; pull_finished?: boolean } };
@@ -29,6 +31,8 @@ export class XMautrixAdapter implements Adapter {
   private state: AdapterStatus["state"] = "starting";
   private unlockState: XUnlockState = { state: "required", detail: "Enter your X Chat PIN to unlock messages.", updatedAt: Date.now() };
   private userId = "";
+  private nativeSend = false;
+  private quotes = new XQuoteIndex();
   private conversations = new Map<string, Conversation>();
   private jobs = new Map<string, Job>();
   private conversationLoads = new Map<string, Promise<Conversation>>();
@@ -65,7 +69,9 @@ export class XMautrixAdapter implements Adapter {
   private requestsFailureVersion = 0;
   private requestsTimer?: NodeJS.Timeout;
   private mediaQueue = new Map<string, () => Promise<void>>();
-  private mediaRunning = 0;
+  private mediaActive = new Map<string, Promise<void>>();
+  private mediaFailed = new Set<string>();
+  private mediaRepair?: { key: string; download?: Promise<void> };
   private urgent = new Set<string>();
   private recentBusy = false;
   private recentRetryAt = new Map<string, number>();
@@ -93,7 +99,8 @@ export class XMautrixAdapter implements Adapter {
   private inboxTimer?: NodeJS.Timeout;
   private checkpoint: string;
   constructor(private options: { accountId: string; session?: { authToken: string; ct0: string }; onFailure?: () => void;
-    rpcFactory?: (event: (event: MautrixEvent) => Promise<void>, exit: () => void) => MautrixRPC; checkpoint?: string }) {
+    rpcFactory?: (event: (event: MautrixEvent) => Promise<void>, exit: () => void) => MautrixRPC; checkpoint?: string;
+    lookupQuote?: typeof lookupXQuote }) {
     this.checkpoint = options.checkpoint || path.join(process.env.DATA_DIR || process.cwd(), ".local/x-mautrix", `${options.accountId.replace(/[^a-zA-Z0-9_-]/g, "_")}.json`);
     const exit = () => { this.state = "disconnected"; if (!this.stopped) options.onFailure?.(); };
     this.rpc = options.rpcFactory?.(event => this.receive(event), exit) || new MautrixProcess(event => this.receive(event), exit);
@@ -113,7 +120,8 @@ export class XMautrixAdapter implements Adapter {
       const values = JSON.parse(fs.readFileSync(path.join(process.cwd(), ".x_auth/cookies.json"), "utf8")) as { name: string; value: string }[];
       cookies = Object.fromEntries(values.map(value => [value.name, value.value]));
     }
-    const profile = await this.rpc.request<{ userId: string }>("start", { cookies });
+    const profile = await this.rpc.request<{ userId: string; nativeSendVersion?: number }>("start", { cookies });
+    this.nativeSend = (profile.nativeSendVersion || 0) >= 1;
     if (!/^\d+$/.test(profile.userId)) throw new MautrixError("missing_account_identity", "start");
     this.userId = profile.userId;
     if (!this.options.rpcFactory) {
@@ -268,11 +276,12 @@ export class XMautrixAdapter implements Adapter {
         : m.trusted === undefined ? saved?.inboxCategory : m.trusted === false ? "spam" : "general", isGroup, sender,
       contact: { externalKey: `x:${chat}`, name, handle, ...(!isGroup ? { avatarUrl: xProfileAvatar(peer?.avatar?.image_url) } : {}) },
       ...(info ? { media: { type: mediaType, url: null, name: info.filename, isGif: Boolean(attachment?.animated_gif) } } : {}),
-      ...(m.message_data?.reply_data?.id ? { replyToExternalKey: `x:${m.message_data.reply_data.id}`, replyPreview: m.message_data.reply_data.text } : {}),
+      ...(m.message_data?.reply_data?.id ? { replyToExternalKey: this.quotes.externalKey(chat, m.message_data.reply_data.id), replyPreview: m.message_data.reply_data.text } : {}),
     };
     await this.onMessage!(message);
     this.savedContacts.set(chat, { name, handle, isGroup, inboxCategory: message.inboxCategory || saved?.inboxCategory || "general" });
     const sequence = String(m.id || "");
+    if (typeof m.id === "string") this.quotes.observe(chat, id, sequence);
     if (!isGroup && message.direction === "out" && typeof m.id === "string") {
       this.onPeerReceipt?.({ chat, id, sequence });
     }
@@ -285,26 +294,73 @@ export class XMautrixAdapter implements Adapter {
       this.save(); this.scheduleHistory();
     }
     // Attachments must never hold up live-text acknowledgement or a send.
-    if (info?.media_hash_key && !this.mediaQueue.has(id) && this.mediaQueue.size < 100) {
-      this.mediaQueue.set(id, async () => {
+    const key = chat + ":" + id;
+    const target = this.mediaRepair?.key === key ? this.mediaRepair : undefined;
+    if (info?.media_hash_key && (target || (!this.mediaActive.has(key) && !this.mediaQueue.has(key) && this.mediaQueue.size < 100))) {
+      const download = async () => {
         const result = await this.rpc.request<{ data: string; mime: string }>("media", { conversation: xMautrixConversationId(chat), mediaHash: info.media_hash_key, keyVersion: m.conversation_key_version || m.message_data?.conversation_key_version, attachmentKeyInfo: event.attachmentKeyInfo });
-        if (this.stopped) return;
+        if (this.stopped) throw new Error("X is disconnected");
         const bytes = Buffer.from(result.data, "base64");
         if (!bytes.length || bytes.length > 25 * 1024 * 1024) throw new Error("Invalid attachment size");
         const url = saveMedia(`x_${this.options.accountId}_${id}`, extFromMime(result.mime), bytes);
         await this.onMessage!({ ...message, historical: true, media: { ...message.media!, url } });
-      });
-      this.drainMedia();
+      };
+      if (target) target.download ??= this.startMedia(key, download);
+      else {
+        this.mediaQueue.set(key, download);
+        this.drainMedia();
+      }
     }
     this.lastMessageAt = Date.now();
   }
+  private startMedia(key: string, task: () => Promise<void>) {
+    const active = this.mediaActive.get(key);
+    if (active) return active;
+    this.mediaQueue.delete(key);
+    const download = task();
+    this.mediaActive.set(key, download);
+    // Retain only identities for retries, never media bytes or attachment keys.
+    void download.then(() => this.mediaFailed.delete(key), () => {
+      if (this.mediaFailed.size >= 128) this.mediaFailed.delete(this.mediaFailed.values().next().value!);
+      this.mediaFailed.add(key);
+    }).finally(() => { this.mediaActive.delete(key); this.drainMedia(); });
+    return download;
+  }
   private drainMedia() {
-    if (this.stopped || this.mediaRunning >= 2) return;
+    if (this.stopped || this.mediaActive.size >= 2) return;
     const next = this.mediaQueue.entries().next().value;
-    if (!next) return;
-    const [id, task] = next;
-    this.mediaQueue.delete(id); this.mediaRunning++;
-    void task().catch(() => {}).finally(() => { this.mediaRunning--; this.drainMedia(); });
+    if (next) this.startMedia(next[0], next[1]);
+  }
+  async recoverMedia(chat: string, message: string, options?: { automatic?: boolean }) {
+    const id = xQuoteId(message);
+    const conversation = xMautrixConversationId(chat);
+    if (!id || (!/^g[1-9]\d{0,19}$/.test(chat) && (!/^\d+-\d+$/.test(chat) || !chat.split("-").includes(this.userId))))
+      throw new Error("Choose a verified X attachment in this chat.");
+    if (this.stopped || this.state !== "ready") throw new Error("X is reconnecting");
+    const key = chat + ":" + id;
+    const active = this.mediaActive.get(key);
+    if (active) return active;
+    if (this.mediaRepair || this.mediaActive.size >= 3 || this.sendCount || Date.now() < this.retryAt)
+      throw new Error("X attachment recovery is busy. Try again later.");
+    const queued = this.mediaQueue.get(key);
+    if (queued) return this.startMedia(key, queued);
+    if (!this.nativeSend) throw new Error("Update the X connector to retry this attachment.");
+    // Auto-repair may retry a failed download, but must never page through
+    // every legacy attachment in the archive. One manual lookup, one window.
+    const sequence = this.quotes.sequence(chat, id);
+    if (options?.automatic && (!sequence || !this.mediaFailed.has(key)))
+      throw new Error("Attachment recovery deferred until X restores this message.");
+    const cursor = sequence && BigInt(sequence) < 9223372036854775807n ? String(BigInt(sequence) + 1n) : "";
+    const target: { key: string; download?: Promise<void> } = { key };
+    this.mediaRepair = target;
+    try {
+      await this.rpc.request("history", { conversation, cursor, messageId: id }, 20_000);
+      if (!target.download) throw new Error("X did not return that attachment. Try again after history restores.");
+      await target.download;
+    } catch (error) {
+      if (error instanceof MautrixError && error.code === "rate_limited") this.deferRateLimit();
+      throw error;
+    } finally { this.mediaRepair = undefined; }
   }
   async resync() {
     if (this.stopped || this.state !== "ready" || this.unlockState.state !== "unlocked") throw new Error("Unlock X chats before resyncing");
@@ -527,62 +583,78 @@ export class XMautrixAdapter implements Adapter {
     if (job) { this.requestedHistory.add(chat); this.scheduleHistory(); }
     else if (!this.completed.has(chat)) { this.jobs.set(chat, { cursor: "", recent: true }); this.scheduleHistory(); }
   }
-  /** Only called for an explicit text reply. null means no body was ever
-   * dispatched, so the hybrid can safely use the browser for this request. */
-  async sendRequest(chat: string, body: string): Promise<SentMessage | null> {
-    if (this.stopped || this.state !== "ready") throw new MautrixError("not_ready", "prepare");
-    if (!body.trim()) throw new MautrixError("empty_message", "prepare");
-    const conversation = xMautrixConversationId(chat);
-    if (/^g\d+$/.test(chat)) return null;
-    const [left, right] = conversation.split(":");
-    if (!/^[1-9]\d*:[1-9]\d*$/.test(conversation) || left === right || ![left, right].includes(this.userId))
-      throw new MautrixError("invalid_request_identity", "prepare");
+  private async acceptRequest(chat: string, conversation: string) {
     if (this.requestsError === "rate_limited" && this.requestsRetryAt > Date.now())
       throw new MautrixError("rate_limited", "prepare");
-    this.sendCount++;
-    try {
-      let preparation = this.preparingRequests.get(chat);
-      if (!preparation) {
-        preparation = this.rpc.request<{ conversation: string; ready: boolean }>("prepareRequest", { conversation }, 10_000)
-          .then(result => {
-            if (result?.conversation !== conversation || typeof result.ready !== "boolean")
-              throw new MautrixError("invalid_request_confirmation", "prepare");
-            return result.ready;
-          })
-          .catch(error => {
-            // Older bridge builds do not implement this body-free operation.
-            if (error instanceof MautrixError && error.code === "unsupported" && error.stage === "prepareRequest" && !error.uncertain)
-              return false;
-            throw new Error(`preparing message failed: ${error instanceof MautrixError ? error.code : "request unavailable"}`);
-          })
-          .finally(() => this.preparingRequests.delete(chat));
-        this.preparingRequests.set(chat, preparation);
-      }
-      if (!await preparation) return null;
-      if (this.stopped || this.state !== "ready") throw new MautrixError("not_ready", "prepare");
-      const sent = await this.send(chat, body);
-      this.repliedAt.set(chat, Date.parse(sent.timestamp));
-      const saved = this.savedContacts.get(chat);
-      if (saved) saved.inboxCategory = "general";
-      return sent;
-    } finally { this.sendCount--; this.scheduleHistory(); }
+    let preparation = this.preparingRequests.get(chat);
+    if (!preparation) {
+      // Deliberately no body, attachment reference or quote in this RPC.
+      preparation = this.rpc.request<{ conversation: string; ready: boolean }>("prepareRequest", { conversation }, 10_000)
+        .then(result => {
+          if (result?.conversation !== conversation || typeof result.ready !== "boolean")
+            throw new MautrixError("invalid_request_confirmation", "prepare");
+          return result.ready;
+        })
+        .catch(error => {
+          throw new Error("preparing message failed: " + (error instanceof MautrixError ? error.code : "request unavailable"));
+        })
+        .finally(() => this.preparingRequests.delete(chat));
+      this.preparingRequests.set(chat, preparation);
+    }
+    if (!await preparation) throw new Error("X could not confirm an encrypted chat for this request. Open the request in X. Nothing was sent.");
   }
-  async send(chat: string, body: string, media?: OutboundMedia, mentions?: string[], reply?: string, context?: OutboundSendContext): Promise<SentMessage> {
-    // Pending requests must go through sendRequest before a body can be sent.
-    if (context?.inboxCategory === "spam" || media || mentions?.length || reply) throw new MautrixError("unsupported", "prepare");
-    if (this.state !== "ready") throw new MautrixError("not_ready", "prepare");
+  async sendRequest(chat: string, body: string, media?: OutboundMedia, mentions?: string[], reply?: string) {
+    return this.dispatch(chat, body, media, mentions, reply, true);
+  }
+  async send(chat: string, body: string, media?: OutboundMedia, mentions?: string[], reply?: string, context?: OutboundSendContext) {
+    if (context?.inboxCategory === "spam") throw new MautrixError("unsupported", "prepare");
+    return this.dispatch(chat, body, media, mentions, reply, false);
+  }
+  private async dispatch(chat: string, body: string, media: OutboundMedia | undefined, mentions: string[] | undefined,
+    reply: string | undefined, request: boolean): Promise<SentMessage> {
+    if (this.stopped || this.state !== "ready") throw new MautrixError("not_ready", "prepare");
+    if (!body.trim() && !media) throw new MautrixError("empty_message", "prepare");
+    if (mentions?.length) throw new Error("Remove tagged mentions before sending this X message.");
+    const conversation = xMautrixConversationId(chat);
+    const group = /^g[1-9]\d{0,19}$/.test(chat);
+    const [left, right] = conversation.split(":");
+    if (!group && (!/^[1-9]\d*:[1-9]\d*$/.test(conversation) || (request && left === right) || ![left, right].includes(this.userId)))
+      throw new MautrixError("invalid_request_identity", "prepare");
+    if ((media || reply || (request && group)) && !this.nativeSend)
+      throw new Error("Rebuild the X connector to send attachments, quoted replies or group requests.");
     this.sendCount++;
     try {
-      const result = await this.rpc.request<{ messageId: string; timestamp: string; sequenceId?: string }>("send", { conversation: xMautrixConversationId(chat), text: body, messageId: randomUUID() });
-      const timestamp = new Date(Number(result.timestamp));
-      if (!result.messageId || !Number.isFinite(timestamp.getTime()) || timestamp.getTime() <= 0) throw new MautrixError("missing_receipt", "send", true);
-      if (result.sequenceId) this.onPeerReceipt?.({ chat, id: result.messageId, sequence: result.sequenceId });
-      return { messageExternalId: `x:${result.messageId}`, timestamp: timestamp.toISOString() };
+      // Validate the local inputs before accepting a request on the user's behalf.
+      const upload = media && await stagedXMedia(media);
+      const quote = reply && await this.quotes.prepare(this.options.accountId, this.userId, chat, reply, this.options.lookupQuote);
+      if (this.stopped || this.state !== "ready") throw new MautrixError("not_ready", "prepare");
+      if (request) await this.acceptRequest(chat, conversation);
+      if (this.stopped || this.state !== "ready") throw new MautrixError("not_ready", "prepare");
+      const messageId = randomUUID();
+      // A separate method prevents an older bridge ignoring unknown JSON fields
+      // and silently sending the caption as a standalone text message.
+      const rich = Boolean(upload || quote);
+      const result = await this.rpc.request<{ messageId: string; timestamp: string; sequenceId?: string }>(
+        rich ? "sendRich" : "send", { conversation, text: body, messageId,
+          ...(upload && { media: upload }), ...(quote && { reply: quote }) });
+      const timestamp = new Date(Number(result?.timestamp));
+      if (!result?.messageId || (rich && result.messageId !== messageId) || !Number.isFinite(timestamp.getTime()) || timestamp.getTime() <= 0)
+        throw new MautrixError("missing_receipt", "send", true);
+      if (result.sequenceId) {
+        this.quotes.observe(chat, result.messageId, result.sequenceId);
+        if (!group) this.onPeerReceipt?.({ chat, id: result.messageId, sequence: result.sequenceId });
+      }
+      if (request) {
+        this.repliedAt.set(chat, timestamp.getTime());
+        const saved = this.savedContacts.get(chat);
+        if (saved) saved.inboxCategory = "general";
+      }
+      return { messageExternalId: "x:" + result.messageId, timestamp: timestamp.toISOString() };
     } finally { this.sendCount--; this.scheduleHistory(); }
   }
   getStatus(): AdapterStatus {
     return { platform: "x", state: this.state, unlock: this.unlockState, detail: "X Chat · Mautrix connector",
-      sync: { lastCheckedAt: this.checkedAt || undefined, lastMessageAt: this.lastMessageAt || undefined, pendingChats: this.jobs.size,
+      sync: { xNativeReplies: this.nativeSend, lastCheckedAt: this.checkedAt || undefined, lastMessageAt: this.lastMessageAt || undefined, pendingChats: this.jobs.size,
         requests: { lastSignalAt: this.requestsLastSignalAt || undefined, lastCheckedAt: this.requestsCheckedAt || undefined, retryAt: this.requestsRetryAt || undefined, error: this.requestsError, total: this.requestsTotal, restoring: Boolean(this.requestsCursor) },
         history: this.checkedAt ? { recentReady: this.completed.size + [...this.jobs.values()].filter(j => !j.recent).length,
           recentPending: [...this.jobs.values()].filter(j => j.recent).length,
@@ -592,5 +664,5 @@ export class XMautrixAdapter implements Adapter {
         blockedChats: [...this.jobs.values()].filter(j => (j.retryAt || 0) > Date.now()).length, retryAt: this.retryAt || undefined, retryReason: this.retryAt > Date.now() ? "rate_limited" : undefined,
         chats: [...this.jobs].map(([externalId, job]) => ({ externalId, phase: job.recent ? "recent" : "older", state: job.retryAt && job.retryAt > Date.now() ? "blocked" : "queued", retryAt: job.retryAt })) } };
   }
-  async stop() { this.stopped = true; this.state = "disconnected"; this.mediaQueue.clear(); clearTimeout(this.timer); clearTimeout(this.recentTimer); clearInterval(this.inboxTimer); clearInterval(this.requestsTimer); clearTimeout(this.requestsWakeTimer); await this.rpc.stop(); }
+  async stop() { this.stopped = true; this.state = "disconnected"; this.mediaQueue.clear(); this.mediaFailed.clear(); clearTimeout(this.timer); clearTimeout(this.recentTimer); clearInterval(this.inboxTimer); clearInterval(this.requestsTimer); clearTimeout(this.requestsWakeTimer); await this.rpc.stop(); }
 }

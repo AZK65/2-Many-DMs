@@ -228,3 +228,15 @@ func TestVersionOneEncryptionAndAttachmentIdentity(t *testing.T) {
 		t.Fatal("unknown encryption must not be marked complete")
 	}
 }
+
+func TestAttachmentRepairOnlyReplaysExactMessage(t *testing.T) {
+	id, seq := "message", "123"
+	evt := &payload.MessageEvent{MessageId: &id, SequenceId: &seq}
+	if !matchesHistoryTarget(evt, "") || !matchesHistoryTarget(evt, id) || matchesHistoryTarget(evt, seq) || matchesHistoryTarget(evt, "other") {
+		t.Fatal("attachment refresh lost the native message identity")
+	}
+	evt.MessageId = nil
+	if !matchesHistoryTarget(evt, seq) || matchesHistoryTarget(evt, id) {
+		t.Fatal("numeric-only attachment target was not isolated")
+	}
+}

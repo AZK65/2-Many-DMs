@@ -336,6 +336,7 @@ import { KeywordAlertControl } from "./KeywordAlertControl";
 import { ChatSearch } from "./ChatSearch";
 import { WisprDictation } from "./WisprDictation";
 import { appendDictation } from "@/lib/wispr-bridge";
+import { xQuoteId } from "@/lib/x-quote";
 import { chatSyncIssue, chatHistoryView, sourceChatUrl, syncHealthView, type SyncStatus } from "@/lib/sync-health";
 import {
   ArchiveIcon,
@@ -688,6 +689,7 @@ export function ChatThread({
 
   useEffect(() => {
     setDraft(loadConversationDraft(conversation.id));
+    setReplyingTo(null);
     setAutoCorrectionNotice(null);
     setRetryMessageId(null);
   }, [conversation.id]);
@@ -2368,7 +2370,7 @@ export function ChatThread({
       pinnedAt: null,
       createdAt: new Date().toISOString(),
       replyToExternalKey:
-        replyTarget?.replyToExternalKey || retryTarget?.replyToExternalKey || null,
+        replyTarget?.externalKey || retryTarget?.replyToExternalKey || null,
       replyPreview: replyTarget
         ? replyTarget.body || (replyTarget.mediaType ? MEDIA_LABEL[replyTarget.mediaType] : "Message")
         : retryTarget?.replyPreview || null,
@@ -3440,6 +3442,11 @@ export function ChatThread({
             const sender = groupMessageSender(m);
             const avName = sender.name;
             const avSrc = sender.avatarUrl;
+            const canReply = !readOnly && !m.deletedAt && !m.groupEvent && (
+              conversation.platform === "telegram" || conversation.platform === "whatsapp" ||
+              (!inbound && discordBotChat) ||
+              (conversation.platform === "x" && syncStatus?.state === "ready" && syncStatus.sync?.xNativeReplies && xQuoteId(m.externalKey))
+            );
             const repliedMessage = m.replyToExternalKey ? messagesByExternalKey.get(m.replyToExternalKey) : undefined;
             const replyNameColor = conversation.isGroup && repliedMessage?.direction === "in"
               ? groupMessageSender(repliedMessage).tone.name
@@ -3551,7 +3558,7 @@ export function ChatThread({
 
                     <ReactionAction message={m} align="right" />
                     {!readOnly && m.mediaType === "image" && <PhotoTranslationAction onClick={() => setPhotoTranslationId(m.id)} />}
-                    {((["telegram", "whatsapp"] as string[]).includes(conversation.platform) || discordBotChat) && <button data-close-menu onClick={() => { setReplyingTo(m); textareaRef.current?.focus(); }} title="Reply" className="rounded-full p-1.5 text-slate-400 transition-colors duration-200 hover:bg-slate-100 hover:text-slate-600 dark:text-neutral-500 dark:hover:bg-neutral-700"><ReplyIcon className="h-4 w-4" /></button>}
+                    {canReply && <button type="button" data-close-menu onClick={() => { setReplyingTo(m); requestAnimationFrame(() => textareaRef.current?.focus()); }} title="Reply" aria-label="Reply" className="rounded-full p-1.5 text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-600 active:bg-slate-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent dark:text-neutral-500 dark:hover:bg-neutral-700 dark:active:bg-neutral-600"><ReplyIcon className="h-4 w-4" /></button>}
                     <PinAction message={m} />
                     {!readOnly && <MessageMutationMenu conversation={conversation} message={m} onSelect={action => setMessageMutation({ id: m.id, action })} />}
                     <button data-close-menu onClick={() => setForwardMsg(m)} title="Forward" className="rounded-full p-1.5 text-slate-400 transition-colors duration-200 hover:bg-slate-100 hover:text-slate-600 dark:text-neutral-500 dark:hover:bg-neutral-700">
@@ -3943,7 +3950,7 @@ export function ChatThread({
                     )}
                     <ReactionAction message={m} align="left" />
                     {!readOnly && m.mediaType === "image" && !m.deletedAt && <PhotoTranslationAction onClick={() => setPhotoTranslationId(m.id)} />}
-                    {(["telegram", "whatsapp"] as string[]).includes(conversation.platform) && <button data-close-menu onClick={() => { setReplyingTo(m); textareaRef.current?.focus(); }} title="Reply" className="rounded-full p-1.5 text-slate-400 transition-colors duration-200 hover:bg-slate-100 hover:text-slate-600 dark:text-neutral-500 dark:hover:bg-neutral-700"><ReplyIcon className="h-4 w-4" /></button>}
+                    {canReply && <button type="button" data-close-menu onClick={() => { setReplyingTo(m); requestAnimationFrame(() => textareaRef.current?.focus()); }} title="Reply" aria-label="Reply" className="rounded-full p-1.5 text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-600 active:bg-slate-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent dark:text-neutral-500 dark:hover:bg-neutral-700 dark:active:bg-neutral-600"><ReplyIcon className="h-4 w-4" /></button>}
                     <PinAction message={m} />
                     <button data-close-menu onClick={() => setForwardMsg(m)} title="Forward" className="rounded-full p-1.5 text-slate-400 transition-colors duration-200 hover:bg-slate-100 hover:text-slate-600 dark:text-neutral-500 dark:hover:bg-neutral-700">
                       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="h-4 w-4">

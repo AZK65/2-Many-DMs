@@ -16,6 +16,7 @@ import { relatedChats } from "@/lib/whatsapp-peers";
 import { peerStatuses } from "@/lib/peer-receipts";
 import { parseDeliveryIds } from "@/lib/message-delivery";
 import { canRetryFailedMessageInPlace } from "@/lib/message-retry";
+import { xQuoteId } from "@/lib/x-quote";
 
 export const runtime = "nodejs";
 
@@ -588,7 +589,7 @@ export async function POST(
   }
 
   const createdAt = new Date();
-  const replyPeers = replyToMessageId && req.headers.get("x-tmd-guest") !== "1"
+  const replyPeers = replyToMessageId && platform !== "x" && req.headers.get("x-tmd-guest") !== "1"
     ? (await relatedChats(prisma, [conversation])).get(params.id) ?? [] : [];
   const replyTarget = replyToMessageId
     ? await prisma.message.findFirst({
@@ -597,6 +598,9 @@ export async function POST(
       })
     : null;
 
+  if (platform === "x" && replyToMessageId && (!replyTarget || replyTarget.deletedAt || !xQuoteId(replyTarget.externalKey))) {
+    return NextResponse.json({ error: "Choose a verified X message in this conversation to quote." }, { status: 400 });
+  }
   const mediaData = media
     ? { mediaType: media.type, mediaUrl: media.url, mediaName: media.name, mediaIsGif: media.isGif === true }
     : {};

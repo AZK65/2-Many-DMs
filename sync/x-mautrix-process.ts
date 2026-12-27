@@ -2,6 +2,8 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createInterface } from "node:readline";
 import path from "node:path";
 
+const isSend = (method: string) => method === "send" || method === "sendRich";
+
 export class MautrixError extends Error {
   constructor(readonly code: string, readonly stage: string, readonly uncertain = false) {
     super(`${uncertain ? "waiting for X acceptance failed: " : ""}${stage}: ${code.replaceAll("_", " ")}`);
@@ -46,7 +48,7 @@ export class MautrixProcess implements MautrixRPC {
     const end = () => {
       if (ended) return; ended = true; lines.close();
       for (const entry of this.pending.values()) {
-        clearTimeout(entry.timer); entry.reject(new MautrixError("connection_closed", entry.method, entry.method === "send"));
+        clearTimeout(entry.timer); entry.reject(new MautrixError("connection_closed", entry.method, isSend(entry.method)));
       }
       this.pending.clear();
       if (!this.stopping) this.onExit();
@@ -63,11 +65,11 @@ export class MautrixProcess implements MautrixRPC {
     const id = String(++this.next);
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
-        this.pending.delete(id); reject(new MautrixError("timeout", method, method === "send"));
+        this.pending.delete(id); reject(new MautrixError("timeout", method, isSend(method)));
       }, timeoutMs);
       this.pending.set(id, { method, resolve, reject, timer });
       this.child!.stdin.write(JSON.stringify({ ...values, method, id }) + "\n", error => {
-        if (error && this.pending.delete(id)) { clearTimeout(timer); reject(new MautrixError("connection_closed", method, method === "send")); }
+        if (error && this.pending.delete(id)) { clearTimeout(timer); reject(new MautrixError("connection_closed", method, isSend(method))); }
       });
     });
   }
