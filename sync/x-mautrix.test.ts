@@ -5,6 +5,9 @@ import os from "node:os";
 import path from "node:path";
 import { XMautrixAdapter } from "./adapters/x-mautrix";
 import { XHybridAdapter } from "./adapters/x-hybrid";
+import { XPinMemory } from "./x-pin-memory";
+import { ConnectorOperations } from "./connector-operations";
+import { ConnectorResync } from "./connector-resync";
 import { MautrixError, type MautrixEvent, type MautrixRPC } from "./x-mautrix-process";
 import type { InboundMessage } from "./adapters/types";
 
@@ -356,6 +359,202 @@ test("an explicit older-history request takes priority without resetting its cur
 function fakeConnector(overrides: any = {}) {
   return { platform: "x" as const, start: async () => {}, stop: async () => {}, send: async () => ({ messageExternalId: "x:confirmed", timestamp: new Date().toISOString() }), unlockChat: async () => ({ state: "unlocked" as const, updatedAt: Date.now() }), getStatus: () => ({ platform: "x" as const, state: "ready" as const }), ...overrides };
 }
+
+function savedPin(armed = true) {
+  return new XPinMemory(async command => {
+    if (command === "take" && armed) { armed = false; return { pin: "0123" }; }
+    if (command === "resume") armed = true;
+    return { saved: true, autoUnlock: armed };
+  }, true);
+}
+
+function freshPrimary(overrides: any = {}) {
+  let unlocked = false;
+  return fakeConnector({
+    unlockChat: async (pin: string) => {
+      assert.equal(pin, "0123");
+      unlocked = true;
+      return { state: "unlocked", pinVerified: true };
+    },
+    getStatus: () => unlocked
+      ? { platform: "x", state: "ready", unlock: { state: "unlocked" }, detail: "Primary" }
+      : { platform: "x", state: "starting", unlock: { state: "required" } },
+    ...overrides,
+  });
+}
+
+test("browser-only work returns to a fresh live connector after idle, preserving events and single ownership", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const closed = deferred<void>(), closing = deferred<void>();
+  const order: string[] = [];
+  const primary = freshPrimary({ start: async () => { order.push("primary"); } });
+  const browser = fakeConnector({
+    send: async () => { order.push("browser send"); return { messageExternalId: "x:browser" }; },
+    stop: async () => { closing.resolve(); await closed.promise; order.push("closed"); },
+  });
+  const adapter = new XHybridAdapter({ accountId: "fixture", primary: fakeConnector(), pinMemory: savedPin(),
+    primaryFactory: () => primary, browserFactory: () => browser });
+  t.after(() => adapter.stop());
+  adapter.onTyping = () => order.push("typing");
+  adapter.onPeerReceipt = () => order.push("receipt");
+  await adapter.start(async () => {});
+  await adapter.send("100-200", "Quote", undefined, undefined, "x:original");
+  t.mock.timers.tick(29_999);
+  assert.equal(adapter.primaryRecoveryDue(), false);
+  t.mock.timers.tick(1);
+  assert.equal(adapter.primaryRecoveryDue(), true);
+  const recovery = adapter.restorePrimary();
+  await closing.promise;
+  assert.equal(adapter.restorePrimary(), recovery);
+  assert.equal(adapter.getStatus().state, "starting");
+  await assert.rejects(adapter.send("100-200", "During handoff"), /reconnecting/);
+  assert.deepEqual(order, ["browser send"]);
+  closed.resolve();
+  await recovery;
+  assert.equal(adapter.getStatus().detail, "Primary");
+  assert.equal(adapter.primaryRecoveryDue(), false);
+  browser.onTyping({}); browser.onPeerReceipt({});
+  primary.onTyping({}); primary.onPeerReceipt({});
+  assert.deepEqual(order, ["browser send", "closed", "primary", "typing", "receipt"]);
+  assert.equal((await adapter.send("100-200", "Next")).messageExternalId, "x:confirmed");
+});
+
+test("ready browser with a failed composer recovers on the next check without replay or waiting for old history", async t => {
+  const history = deferred<void>(), sent = deferred<any>();
+  let tries = 0;
+  const send = () => { tries++; return sent.promise; };
+  const adapter = new XHybridAdapter({ accountId: "fixture", primary: fakeConnector(), pinMemory: savedPin(),
+    primaryFactory: () => freshPrimary({ send }), browserFactory: () => fakeConnector({ send, start: () => history.promise }) });
+  t.after(() => adapter.stop());
+  await adapter.start(async () => {});
+  const switching = adapter.useBrowser();
+  await Promise.resolve();
+  assert.equal(adapter.getStatus().state, "ready");
+  const sending = adapter.send("100-200", "Only once");
+  assert.equal(await adapter.restorePrimary(true), false);
+  sent.reject(new Error("preparing message failed"));
+  await assert.rejects(sending, /preparing/);
+  assert.equal(adapter.primaryRecoveryDue(), true);
+  await adapter.restorePrimary();
+  assert.equal(adapter.getStatus().detail, "Primary");
+  history.resolve(); await switching;
+  assert.equal(tries, 1);
+});
+
+test("X resync restores the primary immediately when idle and respects the worker send lock", async t => {
+  const adapter = new XHybridAdapter({ accountId: "fixture", primary: fakeConnector(), pinMemory: savedPin(),
+    primaryFactory: () => freshPrimary(), browserFactory: () => fakeConnector() });
+  t.after(() => adapter.stop());
+  await adapter.start(async () => {}); await adapter.useBrowser();
+  const operations = new ConnectorOperations<import("./adapters/types").Adapter>();
+  const resync = new ConnectorResync(new Map([["fixture", adapter]]), operations);
+  await operations.send(adapter, async () => assert.throws(() => resync.start("fixture"), /sending/));
+  assert.equal(resync.start("fixture").busy, true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(resync.get("fixture")?.phase, "ready");
+  assert.equal(adapter.getStatus().detail, "Primary");
+});
+
+test("primary and browser cooldowns, user sign-in, and paused Keychain entries prevent handoff", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const until = Date.now() + 90_000;
+  let unlock: string | undefined, stops = 0;
+  const adapter = new XHybridAdapter({ accountId: "fixture", pinMemory: savedPin(false),
+    primary: fakeConnector({ getStatus: () => ({ state: "ready", sync: { retryAt: until } }) }),
+    primaryFactory: () => assert.fail("must not start"),
+    browserFactory: () => fakeConnector({ stop: async () => { stops++; },
+      getStatus: () => ({ state: "ready", unlock: unlock && { state: unlock }, sync: { retryAt: until + 10_000 } }) }) });
+  t.after(() => adapter.stop());
+  await adapter.start(async () => {}); await adapter.useBrowser();
+  t.mock.timers.tick(89_999);
+  assert.equal(await adapter.restorePrimary(true), false);
+  t.mock.timers.tick(1);
+  assert.equal(adapter.primaryRecoveryDue(), false);
+  t.mock.timers.tick(10_000);
+  for (unlock of ["login-required", "rejected", "error", "verifying"]) {
+    assert.equal(adapter.primaryRecoveryDue(), false);
+  }
+  unlock = "unlocked";
+  assert.equal(adapter.primaryRecoveryDue(), true);
+  assert.equal(await adapter.restorePrimary(), false);
+  assert.equal(stops, 0);
+});
+
+test("a rejected saved PIN restores the browser and is never submitted twice", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  let attempts = 0, browsers = 0;
+  const memory = savedPin();
+  const adapter = new XHybridAdapter({ accountId: "fixture", primary: fakeConnector(), pinMemory: memory,
+    primaryFactory: () => freshPrimary({ unlockChat: async () => { attempts++; return { state: "rejected" }; } }),
+    browserFactory: () => { browsers++; return fakeConnector(); } });
+  t.after(() => adapter.stop());
+  await adapter.start(async () => {}); await adapter.useBrowser();
+  await adapter.restorePrimary(true);
+  assert.equal((await memory.status()).autoUnlock, false);
+  assert.match(adapter.getStatus().detail || "", /browser/);
+  t.mock.timers.tick(900_000);
+  await adapter.restorePrimary();
+  assert.equal(attempts, 1);
+  assert.equal(browsers, 2);
+});
+
+test("bridge exit and failed startup back off, then recover without acting on stale exit signals", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const exits: Array<() => void> = [];
+  const adapter = new XHybridAdapter({ accountId: "fixture", pinMemory: savedPin(), browserFactory: () => fakeConnector(),
+    primaryFactory: exit => {
+      exits.push(exit);
+      return freshPrimary({ start: async () => { if (exits.length === 2) throw new Error("offline"); } });
+    } });
+  t.after(() => adapter.stop());
+  await adapter.start(async () => {});
+  exits[0](); await adapter.useBrowser();
+  t.mock.timers.tick(59_999);
+  assert.equal(adapter.primaryRecoveryDue(), false);
+  t.mock.timers.tick(1);
+  await adapter.restorePrimary();
+  assert.match(adapter.getStatus().detail || "", /browser/);
+  t.mock.timers.tick(119_999);
+  assert.equal(adapter.primaryRecoveryDue(), false);
+  t.mock.timers.tick(1);
+  await adapter.restorePrimary();
+  exits[0](); exits[1]();
+  assert.equal(adapter.getStatus().detail, "Primary");
+});
+
+test("a primary send with unknown delivery is never replayed during either handoff", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  let attempts = 0;
+  const send = async () => { attempts++; throw new MautrixError("timeout", "send", true); };
+  const adapter = new XHybridAdapter({ accountId: "fixture", primary: fakeConnector({ send }), pinMemory: savedPin(),
+    primaryFactory: () => freshPrimary({ send }), browserFactory: () => fakeConnector({ send }) });
+  t.after(() => adapter.stop());
+  await adapter.start(async () => {});
+  await assert.rejects(adapter.send("100-200", "One attempt"), /waiting for X acceptance/);
+  await adapter.useBrowser();
+  assert.match(adapter.getStatus().detail || "", /browser/);
+  t.mock.timers.tick(60_000);
+  await adapter.restorePrimary();
+  assert.equal(adapter.getStatus().detail, "Primary");
+  assert.equal(attempts, 1);
+});
+
+test("shutdown while checking Keychain does not open a new X session", async () => {
+  const checking = deferred<void>(), proceed = deferred<void>();
+  const adapter = new XHybridAdapter({ accountId: "fixture", primary: fakeConnector(),
+    pinMemory: {
+      status: async () => { checking.resolve(); await proceed.promise; return { available: true, saved: true, autoUnlock: true }; },
+      restore: async () => assert.fail("must not unlock"),
+    }, browserFactory: () => fakeConnector(), primaryFactory: () => assert.fail("must not start") });
+  await adapter.start(async () => {}); await adapter.useBrowser();
+  const returning = adapter.restorePrimary(true);
+  await checking.promise;
+  const stopping = adapter.stop();
+  proceed.resolve();
+  await stopping;
+  assert.equal(await returning, false);
+  assert.equal(adapter.primaryRecoveryDue(), false);
+});
 
 test("a legacy connector without request support uses browser acceptance before any primary send", async t => {
   const order: string[] = [];

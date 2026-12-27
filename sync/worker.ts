@@ -323,13 +323,14 @@ function pinMemoryForAccount(acc: RunnableAccount) {
 async function restoreRememberedXPin(id: string, adapter: Adapter) {
   if (!(adapter instanceof XAdapter) && !(adapter instanceof XHybridAdapter)) return;
   if (restoredPins.has(adapter) || adapter.getStatus().unlock?.state !== "required" || !connectorOperations.canRecover(adapter)) return;
-  restoredPins.add(adapter);
   await withXPinLock(id, async () => {
-    if (shuttingDown || adapters.get(id) !== adapter || adapter.getStatus().unlock?.state !== "required") return;
-    await pinMemories.get(id)?.restore(async pin => {
-      let result!: XUnlockState;
-      await connectorOperations.runLifecycle(adapter, "recover", async () => { result = await adapter.unlockChat(pin); });
-      return result;
+    if (shuttingDown || adapters.get(id) !== adapter || restoredPins.has(adapter) ||
+        adapter.getStatus().unlock?.state !== "required" || !connectorOperations.canRecover(adapter)) return;
+    restoredPins.add(adapter);
+    // Reserve the lifecycle before taking the saved PIN. No resync can
+    // interleave and wait for the same account's Keychain lock.
+    await connectorOperations.runLifecycle(adapter, "recover", async () => {
+      await pinMemories.get(id)?.restore(pin => adapter.unlockChat(pin));
     });
   });
 }
@@ -359,11 +360,13 @@ function buildAdapter(acc: RunnableAccount): Adapter | null {
       : new WhatsAppAdapter({ clientId: acc.label === "default" ? undefined : acc.id, onIdentities: (identities) => repairWhatsAppIdentities(acc.id, identities) });
   }
   if (acc.platform === "x") {
-    if (acc.driver !== "api" && mautrixPilotEnabled(acc.id)) return new XHybridAdapter({ accountId: acc.id, session: acc.session ? safeJson(acc.session) : undefined });
     if (acc.driver === "api") {
       const auth = acc.session ? safeJson(acc.session) : undefined;
       return new XApiAdapter(auth ? { auth } : {});
     }
+    const pinMemory = pinMemoryForAccount(acc);
+    pinMemories.set(acc.id, pinMemory);
+    if (mautrixPilotEnabled(acc.id)) return new XHybridAdapter({ accountId: acc.id, session: acc.session ? safeJson(acc.session) : undefined, pinMemory });
     return new XAdapter({ accountId: acc.id, session: acc.session ? safeJson(acc.session) : undefined });
   }
   if (acc.platform === "discord") {
@@ -472,7 +475,6 @@ async function reconcileAdapters() {
       }
       const adapter = buildAdapter(acc);
       if (!adapter) continue;
-      if (acc.platform === "x" && acc.driver !== "api") pinMemories.set(acc.id, pinMemoryForAccount(acc));
       adapters.set(acc.id, adapter);
       accountVersions.set(acc.id, version);
       if (acc.platform === "whatsapp") {
@@ -654,7 +656,7 @@ function startControlServer(): Promise<void> {
           if (!(adapter instanceof XAdapter) && !(adapter instanceof XHybridAdapter)) { res.writeHead(404); return res.end(JSON.stringify({ error: "This X connection is not running." })); }
           if (!connectorOperations.canRecover(adapter)) { res.writeHead(409); return res.end(JSON.stringify({ error: "X is busy. Wait for the current operation to finish." })); }
           const result = await withXPinLock(accountId, async () => {
-            if (adapters.get(accountId) !== adapter) throw new Error("Connection changed");
+            if (adapters.get(accountId) !== adapter || !connectorOperations.canRecover(adapter)) throw new Error("Connection changed");
             let unlock!: XUnlockState;
             await connectorOperations.runLifecycle(adapter, "recover", async () => { unlock = await adapter.unlockChat(passcode); });
             const memory = pinMemories.get(accountId);
@@ -1293,6 +1295,14 @@ function startConnectorRecovery() {
       );
     }
     for (const [id, adapter] of adapters) {
+      // A browser can report ready even when its composer is stuck. Check
+      // the hybrid before the generic ready shortcut, using the send lock.
+      if (adapter instanceof XHybridAdapter && connectorOperations.canRecover(adapter) && adapter.primaryRecoveryDue()) {
+        void connectorOperations.runLifecycle(adapter, "recover", async () => {
+          if (!shuttingDown && adapters.get(id) === adapter) await adapter.restorePrimary();
+        }).catch(() => console.warn("[x] Primary recovery deferred"));
+        continue;
+      }
       void restoreRememberedXPin(id, adapter).catch(() => {});
       const { state, detail } = adapter.getStatus();
       const now = Date.now();
