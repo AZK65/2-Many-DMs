@@ -144,20 +144,54 @@ func (m outgoingMedia) read(dir string) ([]byte, *payload.MediaAttachment, error
 	return data, meta, nil
 }
 
+type mentionSpan struct {
+	Start int32 `json:"start"`
+	End   int32 `json:"end"`
+}
+
+var mentionHandle = regexp.MustCompile(`^@[A-Za-z0-9_]{1,15}$`)
+
+// XChat uses code-point indexes. Check ranges against the final outgoing
+// text, including text following non-BMP characters, before uploading.
+func mentionEntities(text string, spans []mentionSpan) ([]*payload.RichTextEntity, error) {
+	if len(spans) == 0 {
+		return nil, nil
+	}
+	content := []rune(text)
+	var previous int32
+	entities := make([]*payload.RichTextEntity, 0, len(spans))
+	for _, span := range spans {
+		if span.Start < previous || span.End <= span.Start || int(span.End) > len(content) || !mentionHandle.MatchString(string(content[span.Start:span.End])) {
+			return nil, errors.New("invalid X mention")
+		}
+		previous = span.End
+		entities = append(entities, &payload.RichTextEntity{StartIndex: &span.Start, EndIndex: &span.End, Content: &payload.RichTextContent{Mention: &payload.MentionRichTextContent{}}})
+	}
+	return entities, nil
+}
+
+func validChat(self, chat string) bool {
+	left, right, _ := strings.Cut(chat, ":")
+	return numericID.MatchString(self) && (groupRequestID.MatchString(chat) || (directRequestID.MatchString(chat) && (left == self || right == self)))
+}
+
 // Upload and key retrieval are pre-dispatch. After invoking Send, require
 // a receipt for this exact mutation before reporting a confirmed message.
 func dispatchMessage(ctx context.Context, client messageSender, r request, dir string) (any, bool, error) {
-	left, right, _ := strings.Cut(r.Conversation, ":")
 	self := client.GetCurrentUserID()
 	if !nativeUUID.MatchString(r.MessageID) || (r.Media == nil && strings.TrimSpace(r.Text) == "") ||
-		(!groupRequestID.MatchString(r.Conversation) && (!directRequestID.MatchString(r.Conversation) || (self != left && self != right))) {
+		!validChat(self, r.Conversation) {
 		return nil, false, errors.New("invalid X send")
 	}
 	quote, err := r.Reply.preview()
 	if err != nil {
 		return nil, false, err
 	}
-	opts := twittermeow.SendEncryptedMessageOpts{ConversationID: r.Conversation, MessageID: r.MessageID, Text: r.Text, ReplyTo: quote}
+	entities, err := mentionEntities(r.Text, r.Mentions)
+	if err != nil {
+		return nil, false, err
+	}
+	opts := twittermeow.SendEncryptedMessageOpts{Entities: entities, ConversationID: r.Conversation, MessageID: r.MessageID, Text: r.Text, ReplyTo: quote}
 	var data []byte
 	var media *payload.MediaAttachment
 	if r.Media != nil {
@@ -187,14 +221,21 @@ func dispatchMessage(ctx context.Context, client messageSender, r request, dir s
 	if err != nil {
 		return nil, true, err
 	}
+	evt, err := sendReceipt(sent, r, self)
+	if err != nil {
+		return nil, true, err
+	}
+	return map[string]any{"messageId": *evt.MessageId, "timestamp": *evt.CreatedAtMsec, "sequenceId": evt.SequenceId}, false, nil
+}
+func sendReceipt(sent *response.SendMessageMutationResponse, r request, self string) (*payload.MessageEvent, error) {
 	missing := errors.New("missing or mismatched X send receipt")
 	if sent == nil {
-		return nil, true, missing
+		return nil, missing
 	}
 	evt, err := twittermeow.DecodeSendMessageMutationMessageEvent(sent.Data.XChatSendCreateMessageEvent.EncodedMessageEvent)
 	if err != nil || evt == nil || evt.MessageId == nil || *evt.MessageId != r.MessageID || evt.CreatedAtMsec == nil ||
 		(evt.ConversationId != nil && *evt.ConversationId != r.Conversation) || (evt.SenderId != nil && *evt.SenderId != self) {
-		return nil, true, missing
+		return nil, missing
 	}
-	return map[string]any{"messageId": *evt.MessageId, "timestamp": *evt.CreatedAtMsec, "sequenceId": evt.SequenceId}, false, nil
+	return evt, nil
 }

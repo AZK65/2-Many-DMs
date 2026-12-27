@@ -1,14 +1,74 @@
-import type { PrismaClient } from "@prisma/client";
+import { xQuoteId } from "../src/lib/x-quote";
+import type { Prisma, PrismaClient } from "@prisma/client";
 import type { Adapter } from "./adapters/types";
 import { messageMutationPolicy, MessageMutationRejected, type MessageMutationAction } from "../src/lib/message-mutations";
 
 export type MutationInput = { conversationId: string; messageId: string; userId: string; requestId: string;
   action: MessageMutationAction; expectedBody: string; expectedEditedAt: string | null; body?: string };
 
+export type XMessageChange = {
+  chat: string; key: string; sequence: string; at: Date;
+  edit: { direction: "in" | "out"; actor: string; text: string } | null;
+};
+
+// Native echoes, remote changes and explicitly confirmed actions must redact
+// the same quoted previews and search metadata. Keep a tombstone for replay.
+async function storeChange(tx: Prisma.TransactionClient,
+  message: { id: string; conversationId: string; externalKey: string | null; editedAt: Date | null },
+  text: string | null, at: Date) {
+  const deleted = text === null;
+  await tx.message.update({ where: { id: message.id }, data: {
+    body: text ?? "Message deleted", editedAt: deleted ? message.editedAt : at, deletedAt: deleted ? at : null,
+    mutationState: null, originalBody: null, translatedBody: null,
+    translationSourceLanguage: null, translationTargetLanguage: null,
+    ...(deleted ? { mediaType: null, mediaUrl: null, mediaName: null, mediaIsGif: false, pinnedAt: null,
+      ocrText: null, ocrStatus: "skipped", replyToExternalKey: null, replyPreview: null, replySender: null } : {}),
+  } });
+  if (message.externalKey) await tx.message.updateMany({
+    where: { conversationId: message.conversationId, replyToExternalKey: message.externalKey },
+    data: { replyPreview: text?.slice(0, 300) ?? "Message deleted" },
+  });
+  await tx.emailCapture.deleteMany({ where: { messageId: message.id } });
+  if (deleted) {
+    await tx.reaction.deleteMany({ where: { messageId: message.id } });
+    await tx.keywordAlertHit.deleteMany({ where: { messageId: message.id } });
+  }
+}
+
 export class MessageMutations {
   private running = new Map<string, Promise<unknown>>();
   constructor(private db: PrismaClient, private adapterFor: (id: string) => Adapter | undefined,
     private withConnector: <T>(adapter: Adapter, task: () => Promise<T>) => Promise<T>) {}
+
+  // This path is for authenticated connector events only. It never dispatches
+  // an outbound action. A missing UUID can be recovered from a scoped receipt.
+  async applyXChange(accountId: string, change: XMessageChange) {
+    const { chat, sequence, at, edit } = change;
+    if (!xQuoteId(change.key) || !/^[1-9]\d{0,18}$/.test(sequence) || !Number.isFinite(at.getTime())) return "ignored";
+    return this.db.$transaction(async tx => {
+      let key = change.key;
+      if (key === "x:" + sequence) {
+        const facts = await tx.$queryRaw<{ key: string }[]>`
+          SELECT key FROM PeerReceipt WHERE accountId = ${accountId} AND chat = ${chat}
+            AND value = ${sequence} AND key LIKE 'x:%' LIMIT 2`;
+        if (facts.length > 1 || (facts.length && !xQuoteId(facts[0].key))) return "ignored";
+        if (facts.length) key = facts[0].key;
+      }
+      const message = await tx.message.findFirst({
+        where: { externalKey: key, conversation: { platform: "x", accountId, externalId: chat } },
+        select: { id: true, conversationId: true, externalKey: true, direction: true, editedAt: true, deletedAt: true,
+          mutationState: true, createdAt: true, senderContact: { select: { externalKey: true } } },
+      });
+      if (!message) return "missing";
+      if (message.deletedAt || message.mutationState || message.createdAt > at || (message.editedAt && message.editedAt >= at))
+        return "ignored";
+      if (edit && (edit.direction !== message.direction || !edit.text.trim() ||
+          (chat.startsWith("g") && edit.direction === "in" && message.senderContact?.externalKey !== "x:user:" + edit.actor)))
+        return "ignored";
+      await storeChange(tx, message, edit?.text ?? null, at);
+      return "changed";
+    });
+  }
 
   async execute(input: MutationInput) {
     if (!input || !["edit", "delete"].includes(input.action) || typeof input.expectedBody !== "string" ||
@@ -52,25 +112,7 @@ export class MessageMutations {
       await this.withConnector(adapter, () => input.action === "edit"
         ? adapter.editMessage!(conversation.externalId!, message.externalKey!, input.body!, { expectedBody: message.body })
         : adapter.deleteMessage!(conversation.externalId!, message.externalKey!, { expectedBody: message.body }));
-      const deleted = input.action === "delete";
-      await this.db.$transaction(async tx => {
-        await tx.message.update({ where: { id: message.id }, data: {
-          body: deleted ? "Message deleted" : input.body!,
-          editedAt: deleted ? message.editedAt : new Date(), deletedAt: deleted ? new Date() : null,
-          mutationState: null, originalBody: null, translatedBody: null,
-          translationSourceLanguage: null, translationTargetLanguage: null,
-          ...(deleted ? { mediaType: null, mediaUrl: null, mediaName: null, mediaIsGif: false, pinnedAt: null,
-            ocrText: null, ocrStatus: "skipped", replyToExternalKey: null, replyPreview: null, replySender: null } : {}),
-        } });
-        // Cached quotes and searchable email captures must not retain removed text.
-        await tx.message.updateMany({ where: { conversationId: conversation.id, replyToExternalKey: message.externalKey },
-          data: { replyPreview: deleted ? "Message deleted" : input.body!.slice(0, 300) } });
-        await tx.emailCapture.deleteMany({ where: { messageId: message.id } });
-        if (deleted) {
-          await tx.reaction.deleteMany({ where: { messageId: message.id } });
-          await tx.keywordAlertHit.deleteMany({ where: { messageId: message.id } });
-        }
-      });
+      await this.db.$transaction(tx => storeChange(tx, message, input.action === "delete" ? null : input.body!, new Date()));
       return this.snapshot(message.id);
     } catch (error) {
       if (error instanceof MessageMutationRejected) {

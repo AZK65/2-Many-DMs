@@ -107,6 +107,31 @@ test("native mutations are account-scoped, idempotent, conflict-safe and survive
     await persistInbound({ ...xInbound, messageExternalId: "x:preview:deleted-outgoing" });
     assert.equal((await prisma.message.findUniqueOrThrow({ where: { id: xMessage.id } })).body, "Message deleted");
     assert.equal(await prisma.message.count({ where: { conversationId: xMessage.conversationId } }), 2, "deleted messages do not reappear as native or preview copies");
+
+    const peer = { ...xInbound, direction: "in" as const,
+      messageExternalId: "x:00000000-0000-4000-8000-000000000003", body: "Peer original", timestamp: new Date() };
+    await persistInbound(peer);
+    const row = await prisma.message.findUniqueOrThrow({ where: { externalKey: peer.messageExternalId } });
+    const quote = await prisma.message.create({ data: { conversationId: row.conversationId, direction: "out", body: "Reply",
+      replyToExternalKey: peer.messageExternalId, replyPreview: peer.body } });
+    const at = new Date(row.createdAt.getTime() + 1000);
+    const change = { chat: peer.chatExternalId, key: peer.messageExternalId, sequence: "9007199254740993", at,
+      edit: { direction: "in" as const, actor: "222", text: "Updated" } };
+    assert.equal(await xService.applyXChange(account.id, change), "missing");
+    assert.equal(await xService.applyXChange(xAccount.id, { ...change, chat: "111-999" }), "missing");
+    assert.equal(await xService.applyXChange(xAccount.id, { ...change, edit: { ...change.edit, direction: "out" } }), "ignored");
+    assert.equal(await xService.applyXChange(xAccount.id, change), "changed");
+    assert.equal(await xService.applyXChange(xAccount.id, { ...change, at: new Date(at.getTime()-1) }), "ignored");
+    const saved = (id: string) => prisma.message.findUniqueOrThrow({ where: { id } });
+    assert.equal((await saved(quote.id)).replyPreview, "Updated");
+    await persistInbound(peer);
+    assert.equal((await saved(row.id)).body, "Updated");
+    assert.equal(await xService.applyXChange(xAccount.id, { ...change, at: new Date(at.getTime()+1), edit: null }), "changed");
+    await persistInbound(peer);
+    assert.equal((await saved(row.id)).body, "Message deleted");
+    assert.equal((await saved(quote.id)).replyPreview, "Message deleted");
+    assert.equal(await xService.applyXChange(xAccount.id, { ...change, at: new Date(at.getTime()+2) }), "ignored");
+    assert.equal(xCalls, 2, "remote changes do not dispatch outbound actions");
   } finally {
     await store?.prisma.$disconnect();
     process.env.DATABASE_URL = previousUrl;

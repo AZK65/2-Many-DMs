@@ -366,7 +366,15 @@ function buildAdapter(acc: RunnableAccount): Adapter | null {
     }
     const pinMemory = pinMemoryForAccount(acc);
     pinMemories.set(acc.id, pinMemory);
-    if (mautrixPilotEnabled(acc.id)) return new XHybridAdapter({ accountId: acc.id, session: acc.session ? safeJson(acc.session) : undefined, pinMemory });
+    if (mautrixPilotEnabled(acc.id)) return new XHybridAdapter({
+      accountId: acc.id, session: acc.session ? safeJson(acc.session) : undefined, pinMemory,
+      onChange: async change => {
+        if (shuttingDown) return "ignored";
+        const result = await messageMutations.applyXChange(acc.id, change);
+        if (result === "changed") publishInboxChange();
+        return result;
+      },
+    });
     return new XAdapter({ accountId: acc.id, session: acc.session ? safeJson(acc.session) : undefined });
   }
   if (acc.platform === "discord") {

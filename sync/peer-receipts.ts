@@ -13,7 +13,9 @@ export function receiptFact(accountId: string, platform: string, event: PeerSign
   if (platform === "whatsapp" && /^\d+@(c\.us|lid)$/.test(chat) && "status" in event && /^[\w-]{1,160}$/.test(event.id)) {
     return { accountId, chat, key: `whatsapp:${chat}:${event.id}`, value: event.status };
   }
-  if (platform === "x" && /^\d+-\d+$/.test(chat) && "id" in event && /^[\da-f-]{1,64}$/i.test(event.id)) {
+  // Persist group sequence IDs for exact XChat mutations after restart.
+  // Only direct conversations accept read-status events.
+  if (platform === "x" && (/^\d+-\d+$/.test(chat) || ("sequence" in event && /^g[1-9]\d{0,19}$/.test(chat))) && "id" in event && /^[\da-f-]{1,64}$/i.test(event.id)) {
     const value = "sequence" in event ? event.sequence : event.status;
     if (value === "seen" || positive.test(value)) return { accountId, chat, key: "x:" + event.id, value };
   }

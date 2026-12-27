@@ -40,6 +40,8 @@ type request struct {
 	InboxCursor       *payload.XChatCursor      `json:"inboxCursor"`
 	Text              string                    `json:"text"`
 	MessageID         string                    `json:"messageId"`
+	Target            *mutationTarget           `json:"target"`
+	Mentions          []mentionSpan             `json:"mentions"`
 	Media             *outgoingMedia            `json:"media"`
 	Reply             *outgoingReply            `json:"reply"`
 	MediaHash         string                    `json:"mediaHash"`
@@ -145,8 +147,22 @@ func (b *bridge) emit(v any) {
 	_ = json.NewEncoder(b.output).Encode(v)
 }
 func (b *bridge) event(ctx context.Context, evt types.TwitterEvent) bool {
+	if inspection, ok := ctx.Value(inspectionKey{}).(*inspection); ok && inspection.capture(evt) {
+		return true
+	}
 	historical := ctx.Value(historicalKey{}) == true
 	switch e := evt.(type) {
+	case *types.MessageEdit:
+		return b.deliver(ctx, map[string]any{"event": "message_edit", "conversationId": e.ConversationID, "timestamp": e.Time,
+			"sequence": e.MessageData.ID, "actor": e.MessageData.SenderID, "text": e.MessageData.Text})
+	case *types.MessageDelete:
+		for _, removed := range e.Messages {
+			if !b.deliver(ctx, map[string]any{"event": "message_delete", "conversationId": e.ConversationID, "timestamp": e.Time,
+				"sequence": removed.MessageID}) {
+				return false
+			}
+		}
+		return true
 	case *types.ConversationRead:
 		if e.SenderID != "" && e.LastReadEventID != "" {
 			b.emit(map[string]any{"event": "peer_read", "conversationId": e.ConversationID, "actor": e.SenderID, "through": e.LastReadEventID})
@@ -358,7 +374,7 @@ func (b *bridge) handle(r request) {
 		profile, err = b.client.LoadMessagesPage(ctx)
 		if err == nil {
 			b.client.SetCurrentUserID(profile.ID)
-			result = map[string]any{"userId": profile.ID, "name": profile.Name, "handle": profile.ScreenName, "nativeSendVersion": 1}
+			result = map[string]any{"userId": profile.ID, "name": profile.Name, "handle": profile.ScreenName, "nativeSendVersion": 2}
 		}
 	case "unlock":
 		b.lifecycle.Lock()
@@ -402,7 +418,7 @@ func (b *bridge) handle(r request) {
 		}
 		result, err = b.requestInbox(ctx, r)
 	case "prepareRequest":
-		if !b.ready.Load() || r.Text != "" || r.MessageID != "" || r.Media != nil || r.Reply != nil {
+		if !b.ready.Load() || r.Text != "" || r.MessageID != "" || r.Media != nil || r.Reply != nil || r.Target != nil || len(r.Mentions) > 0 {
 			b.fail(r.ID, "not_ready", r.Method, false)
 			return
 		}
@@ -503,6 +519,16 @@ func (b *bridge) handle(r request) {
 			if err == nil {
 				result = map[string]any{"cursor": next, "hasMore": data.Data.GetConversationPage.HasMore, "count": len(data.Data.GetConversationPage.EncodedMessageEvents)}
 			}
+		}
+	case "edit", "delete":
+		if !b.ready.Load() {
+			b.fail(r.ID, "not_ready", r.Method, false)
+			return
+		}
+		result, uncertain, err = dispatchMutation(ctx, b.client, r, b.resolveTarget)
+		if errors.Is(err, errTarget) {
+			b.fail(r.ID, "unverified_target", r.Method, uncertain)
+			return
 		}
 	case "send", "sendRich":
 		if !b.ready.Load() {

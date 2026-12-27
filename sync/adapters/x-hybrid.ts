@@ -1,6 +1,7 @@
 import type { Adapter, AdapterStatus, InboundMessage, InboundReaction, OutboundMedia, OutboundSendContext, SentMessage } from "./types";
+import { MessageMutationRejected } from "../../src/lib/message-mutations";
 import { XAdapter } from "./x";
-import { XMautrixAdapter } from "./x-mautrix";
+import { XMautrixAdapter, type XChangeHandler } from "./x-mautrix";
 import { MautrixError } from "../x-mautrix-process";
 import { withXPinLock, type XPinMemory } from "../x-pin-memory";
 import type { XUnlockState } from "../../src/lib/x-unlock-state";
@@ -10,7 +11,7 @@ type Unlockable = Adapter & {
   sendRequest?: XMautrixAdapter["sendRequest"];
 };
 type BrowserReason = "primary exited" | "startup failed" | "uncertain delivery" |
-  "mention" | "edit" | "delete" | "manual";
+  "manual";
 const BROWSER_IDLE_MS = 30_000;
 const STABLE_MS = 120_000;
 
@@ -35,6 +36,7 @@ export class XHybridAdapter implements Adapter {
   private primarySince = 0;
   private idleWaiters: (() => void)[] = [];
   constructor(private options: { accountId: string; session?: { authToken: string; ct0: string };
+    onChange?: XChangeHandler;
     pinMemory?: Pick<XPinMemory, "status" | "restore">;
     primaryFactory?: (onFailure: () => void) => Unlockable;
     primary?: Unlockable; browserFactory?: () => Unlockable }) {
@@ -48,7 +50,7 @@ export class XHybridAdapter implements Adapter {
       this.fallbackPending = "primary exited";
       if (!this.sending && !this.returning) void this.useBrowser(undefined, this.fallbackPending).catch(() => {});
     };
-    const primary = primaryFactory?.(onFailure) || new XMautrixAdapter({ accountId, session, onFailure });
+    const primary = primaryFactory?.(onFailure) || new XMautrixAdapter({ accountId, session, onFailure, onChange: this.options.onChange });
     return primary;
   }
   private async startConnector(connector: Unlockable) {
@@ -174,13 +176,9 @@ export class XHybridAdapter implements Adapter {
       return this.duringSend(() => this.primary.sendRequest!(chat, body, media, mentions, reply));
     }
     const send = () => this.duringSend(() => this.active.send(chat, body, media, mentions, reply, context));
-    if (this.active === this.primary && (!mentions?.length || media || reply)) return send();
+    if (this.active === this.primary) return send();
     if (reply) throw new Error("Wait for the primary X connector to reconnect before quoting a message.");
-    return this.browserAction(async () => {
-      if (this.active === this.primary) await this.useBrowser(chat, "mention");
-      if (this.stopped) throw new Error("X is disconnected");
-      return send();
-    });
+    return this.browserAction(send);
   }
   private async browserAction<T>(action: () => Promise<T>): Promise<T> {
     if (this.returning || this.stopped) throw new Error("X is reconnecting");
@@ -200,7 +198,7 @@ export class XHybridAdapter implements Adapter {
     catch (error) {
       // No retry here, even for network failures. The worker keeps ambiguous
       // delivery visible so the user can inspect X before another send.
-      if (error instanceof MautrixError && error.uncertain && this.active === this.primary && this.primary.getStatus().state !== "ready")
+      if (error instanceof MautrixError && error.uncertain && this.active === this.primary && this.primary.getStatus().state === "disconnected")
         this.fallbackPending = "uncertain delivery";
       throw error;
     } finally {
@@ -225,18 +223,23 @@ export class XHybridAdapter implements Adapter {
   }
   async markRead(...args: Parameters<NonNullable<Adapter["markRead"]>>) { await this.active.markRead?.(...args); }
   async refreshAvatar(...args: Parameters<NonNullable<Adapter["refreshAvatar"]>>) { return this.active.refreshAvatar ? this.active.refreshAvatar(...args) : { source: "unavailable" as const }; }
+  private async change(operation: (connector: Unlockable) => Promise<void>) {
+    if (this.stopped || this.returning || this.switching || this.active.getStatus().state !== "ready")
+      throw new MessageMutationRejected("X is reconnecting. Nothing was changed.");
+    const connector = this.active;
+    const run = () => this.duringSend(() => operation(connector));
+    return connector === this.primary ? run() : this.browserAction(run);
+  }
   async editMessage(...args: Parameters<NonNullable<Adapter["editMessage"]>>) {
-    return this.browserAction(async () => {
-      await this.useBrowser(undefined, "edit");
-      if (this.stopped || !this.active.editMessage) throw new Error("Editing is unavailable");
-      await this.active.editMessage(...args);
+    return this.change(async connector => {
+      if (!connector.editMessage) throw new MessageMutationRejected("Editing is unavailable on this X connection.");
+      await connector.editMessage(...args);
     });
   }
   async deleteMessage(...args: Parameters<NonNullable<Adapter["deleteMessage"]>>) {
-    return this.browserAction(async () => {
-      await this.useBrowser(undefined, "delete");
-      if (this.stopped || !this.active.deleteMessage) throw new Error("Deleting is unavailable");
-      await this.active.deleteMessage(...args);
+    return this.change(async connector => {
+      if (!connector.deleteMessage) throw new MessageMutationRejected("Deleting is unavailable on this X connection.");
+      await connector.deleteMessage(...args);
     });
   }
   async recoverMedia(...args: Parameters<NonNullable<Adapter["recoverMedia"]>>) {

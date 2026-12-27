@@ -47,9 +47,14 @@ test("receipts survive arrival before persistence, replay and out-of-order reads
   const chat = "10-20";
   x({ chat, through: "1999999999999999999" });
   x({ chat, id: "abc", sequence: "1999999999999999999" });
+  x({ chat: "g123", id: "abc", sequence: "9007199254740993" });
+  x({ chat: "g123", id: "abc", status: "seen" });
   x({ chat, id: "def", sequence: "2000000000000000000" });
   await writer.flush();
   assert.equal(signals, 2);
+  const group = await db.$queryRaw<{ value: string }[]>`SELECT value FROM PeerReceipt WHERE accountId = 'x' AND chat = 'g123'`;
+  assert.deepEqual(group, [{ value: "9007199254740993" }]);
+  assert.equal((await get("x", "g123", ["x:abc"], true)).size, 0);
   x({ chat, through: "1999999999999999998" });
   await writer.flush();
   assert.equal(signals, 2);

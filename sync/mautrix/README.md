@@ -54,7 +54,7 @@ retry; unrelated inbox messages continue. The connector does not fabricate their
 contents or claim that affected history is complete.
 
 Rebuild with `npm run x:build` and restart sync to enable native attachments,
-quoted replies and request replies. On an unlocked account, use Reply on a
+quoted replies, request replies, mentions, edits and deletions. On an unlocked account, use Reply on a
 verified message in the same chat. You can include one photo, GIF or video
 (up to 25 MB or the workspace limit) with an optional caption. The bridge
 uploads it through XChat before sending. An upload failure stops the send.
@@ -69,15 +69,29 @@ history window for the exact message without moving the history cursor.
 If the sequence is unknown and the message is outside the latest window,
 the file may have to wait for background restoration.
 
-These operations stay on Mautrix while it is active. Older bridges must be
-updated for rich sends. The browser remains available for connector failures,
-standalone tagged mentions, edits and deletions.
+Type an @handle or select a group member in the composer. The connector
+marks native mentions in messages, captions and edits using Unicode offsets.
+To change a sent message, open its menu and choose Edit message or Delete
+for everyone. The connector verifies the original author, conversation,
+native ID and text in XChat history before dispatch. Deletion always targets
+a single message for everyone. If verification fails, refresh the thread
+or check it in X. The CRM never substitutes a local-only deletion.
+
+Incoming edits and deletions update matching messages and quoted previews.
+A change arriving before its original can wait in a bounded in-memory queue.
+Unknown message identities stay unresolved. Native sequence IDs are indexed
+per connected account and chat so future updates can match after restarts.
+
+On accounts using Mautrix, these actions never start the browser. An old
+bridge requires a rebuild. The saved browser is a backup when the primary
+connector cannot start or goes down. The worker returns to Mautrix when
+recovery is possible with automatic unlock enabled.
 Only one connector runs at a time. A quote cannot be sent as plain text
 during a switch. The CRM leaves unconfirmed sends for delivery review and
 does not replay them. A locked browser may require its own Chat PIN.
 
 This beta does not yet provide complete feature parity: incoming reactions,
-remote edits/deletions, multi-attachment messages beyond the first attachment,
+multi-attachment messages beyond the first attachment,
 and legacy non-encrypted media need follow-up before a general release.
 Text sending/receiving during restoration and browser fallback have been tested.
 Keep the browser default when you need the features listed above. Older history

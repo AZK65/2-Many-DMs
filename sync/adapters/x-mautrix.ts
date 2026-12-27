@@ -1,3 +1,4 @@
+import type { XMessageChange } from "../message-mutations";
 import { xMembershipBody } from "../group-events";
 import fs from "node:fs";
 import path from "node:path";
@@ -8,6 +9,9 @@ import { MautrixError, MautrixProcess, type MautrixRPC, type MautrixEvent } from
 import { xBrowserConversationId, xMautrixConversationId } from "../x-mautrix-pilot";
 import { saveMedia, extFromMime } from "../media";
 import { isXPlaceholderIdentity, xProfileAvatar } from "../x-contact-identity";
+import { xMentions, xMentionsMe } from "../../src/lib/x-mentions";
+import { changeXMessage, savedXSequence } from "../x-native-actions";
+import { MessageMutationRejected, isNativeXMutationKey } from "../../src/lib/message-mutations";
 import { xQuoteId } from "../../src/lib/x-quote";
 import { XQuoteIndex, stagedXMedia, type lookupXQuote } from "../x-native-send";
 
@@ -22,6 +26,8 @@ function members(conversation?: Conversation): Participant[] {
     ...(conversation?.group_admins_results || []), ...(conversation?.group_removed_users || [])];
 }
 
+export type XChangeHandler = (change: XMessageChange) => Promise<"missing" | "ignored" | "changed">;
+
 export class XMautrixAdapter implements Adapter {
   onTyping?: Adapter["onTyping"];
   onPeerReceipt?: Adapter["onPeerReceipt"];
@@ -32,7 +38,10 @@ export class XMautrixAdapter implements Adapter {
   private unlockState: XUnlockState = { state: "required", detail: "Enter your X Chat PIN to unlock messages.", updatedAt: Date.now() };
   private userId = "";
   private nativeSend = false;
+  private nativeActions = false;
+  private handle = "";
   private quotes = new XQuoteIndex();
+  private pendingChanges = new Map<string, XMessageChange>();
   private conversations = new Map<string, Conversation>();
   private jobs = new Map<string, Job>();
   private conversationLoads = new Map<string, Promise<Conversation>>();
@@ -100,7 +109,7 @@ export class XMautrixAdapter implements Adapter {
   private checkpoint: string;
   constructor(private options: { accountId: string; session?: { authToken: string; ct0: string }; onFailure?: () => void;
     rpcFactory?: (event: (event: MautrixEvent) => Promise<void>, exit: () => void) => MautrixRPC; checkpoint?: string;
-    lookupQuote?: typeof lookupXQuote }) {
+    onChange?: XChangeHandler; lookupQuote?: typeof lookupXQuote }) {
     this.checkpoint = options.checkpoint || path.join(process.env.DATA_DIR || process.cwd(), ".local/x-mautrix", `${options.accountId.replace(/[^a-zA-Z0-9_-]/g, "_")}.json`);
     const exit = () => { this.state = "disconnected"; if (!this.stopped) options.onFailure?.(); };
     this.rpc = options.rpcFactory?.(event => this.receive(event), exit) || new MautrixProcess(event => this.receive(event), exit);
@@ -120,8 +129,10 @@ export class XMautrixAdapter implements Adapter {
       const values = JSON.parse(fs.readFileSync(path.join(process.cwd(), ".x_auth/cookies.json"), "utf8")) as { name: string; value: string }[];
       cookies = Object.fromEntries(values.map(value => [value.name, value.value]));
     }
-    const profile = await this.rpc.request<{ userId: string; nativeSendVersion?: number }>("start", { cookies });
+    const profile = await this.rpc.request<{ userId: string; handle?: string; nativeSendVersion?: number }>("start", { cookies });
     this.nativeSend = (profile.nativeSendVersion || 0) >= 1;
+    this.nativeActions = (profile.nativeSendVersion || 0) >= 2;
+    this.handle = profile.handle || "";
     if (!/^\d+$/.test(profile.userId)) throw new MautrixError("missing_account_identity", "start");
     this.userId = profile.userId;
     if (!this.options.rpcFactory) {
@@ -160,8 +171,37 @@ export class XMautrixAdapter implements Adapter {
     }
     return this.unlockState;
   }
+  private async receiveChange(event: MautrixEvent) {
+    const chat = xBrowserConversationId(event.conversationId || "");
+    const sequence = event.sequence;
+    const at = new Date(Number(event.timestamp));
+    const group = /^g[1-9]\d{0,19}$/.test(chat);
+    const direct = /^\d+-\d+$/.test(chat) && chat.split("-").includes(this.userId);
+    if (!this.options.onChange || (!group && !direct) || typeof sequence !== "string" ||
+        !/^[1-9]\d{0,18}$/.test(sequence) || !(at.getTime() > 0)) return;
+    let edit: XMessageChange["edit"] = null;
+    if (event.event === "message_edit") {
+      if (typeof event.actor !== "string" || !/^\d+$/.test(event.actor) || typeof event.text !== "string" ||
+          !event.text.trim() || (direct && !chat.split("-").includes(event.actor))) return;
+      edit = { actor: event.actor, direction: event.actor === this.userId ? "out" : "in", text: event.text };
+    }
+    const key = this.quotes.externalKey(chat, sequence);
+    const change = { chat, sequence, key, at, edit };
+    const pendingKey = chat + ":" + sequence;
+    const prior = this.pendingChanges.get(pendingKey);
+    if (prior && (prior.at >= at || !prior.edit)) return;
+    const result = await this.options.onChange(change);
+    if (result !== "missing" || this.stopped) return;
+    const newer = this.pendingChanges.get(pendingKey);
+    if (newer && (newer.at >= at || !newer.edit)) return;
+    // A newer page can contain an edit before its original message. Keep
+    // only the newest change in memory until the exact sequence arrives.
+    if (this.pendingChanges.size >= 256) this.pendingChanges.delete(this.pendingChanges.keys().next().value!);
+    this.pendingChanges.set(pendingKey, change);
+  }
   private async receive(event: MautrixEvent) {
     if (this.stopped) throw new Error("Connector stopped");
+    if (event.event === "message_edit" || event.event === "message_delete") return this.receiveChange(event);
     if (event.event === "peer_read") {
       const chat = xBrowserConversationId(event.conversationId || "");
       const pair = chat.split("-");
@@ -275,6 +315,7 @@ export class XMautrixAdapter implements Adapter {
       inboxCategory: timestamp <= (this.repliedAt.get(chat) || 0) ? "general"
         : m.trusted === undefined ? saved?.inboxCategory : m.trusted === false ? "spam" : "general", isGroup, sender,
       contact: { externalKey: `x:${chat}`, name, handle, ...(!isGroup ? { avatarUrl: xProfileAvatar(peer?.avatar?.image_url) } : {}) },
+      ...(isGroup && xMentionsMe(m.message_data?.text || "", this.handle, m.message_data?.entities?.user_mentions) ? { mentionsMe: true } : {}),
       ...(info ? { media: { type: mediaType, url: null, name: info.filename, isGif: Boolean(attachment?.animated_gif) } } : {}),
       ...(m.message_data?.reply_data?.id ? { replyToExternalKey: this.quotes.externalKey(chat, m.message_data.reply_data.id), replyPreview: m.message_data.reply_data.text } : {}),
     };
@@ -282,9 +323,18 @@ export class XMautrixAdapter implements Adapter {
     this.savedContacts.set(chat, { name, handle, isGroup, inboxCategory: message.inboxCategory || saved?.inboxCategory || "general" });
     const sequence = String(m.id || "");
     if (typeof m.id === "string") this.quotes.observe(chat, id, sequence);
-    if (!isGroup && message.direction === "out" && typeof m.id === "string") {
-      this.onPeerReceipt?.({ chat, id, sequence });
+    const changeKey = chat + ":" + sequence;
+    let deleted = false;
+    const pending = this.pendingChanges.get(changeKey);
+    if (pending && this.options.onChange && typeof m.id === "string") {
+      const applied = await this.options.onChange({ ...pending, key: message.messageExternalId });
+      if (this.pendingChanges.get(changeKey) === pending) this.pendingChanges.delete(changeKey);
+      deleted = applied === "changed" && !pending.edit;
     }
+    // Persist the native mapping for both directions. Only outgoing
+    // direct messages can produce a visible read receipt.
+    if (typeof m.id === "string" && (message.direction === "out" || id !== sequence))
+      this.onPeerReceipt?.({ chat, id, sequence });
     if (this.unsupportedEvents.get(sequence) === chat) {
       this.unsupportedEvents.delete(sequence);
       if (!this.hasUnsupported(chat)) {
@@ -296,7 +346,7 @@ export class XMautrixAdapter implements Adapter {
     // Attachments must never hold up live-text acknowledgement or a send.
     const key = chat + ":" + id;
     const target = this.mediaRepair?.key === key ? this.mediaRepair : undefined;
-    if (info?.media_hash_key && (target || (!this.mediaActive.has(key) && !this.mediaQueue.has(key) && this.mediaQueue.size < 100))) {
+    if (!deleted && info?.media_hash_key && (target || (!this.mediaActive.has(key) && !this.mediaQueue.has(key) && this.mediaQueue.size < 100))) {
       const download = async () => {
         const result = await this.rpc.request<{ data: string; mime: string }>("media", { conversation: xMautrixConversationId(chat), mediaHash: info.media_hash_key, keyVersion: m.conversation_key_version || m.message_data?.conversation_key_version, attachmentKeyInfo: event.attachmentKeyInfo });
         if (this.stopped) throw new Error("X is disconnected");
@@ -614,7 +664,9 @@ export class XMautrixAdapter implements Adapter {
     reply: string | undefined, request: boolean): Promise<SentMessage> {
     if (this.stopped || this.state !== "ready") throw new MautrixError("not_ready", "prepare");
     if (!body.trim() && !media) throw new MautrixError("empty_message", "prepare");
-    if (mentions?.length) throw new Error("Remove tagged mentions before sending this X message.");
+    const tags = xMentions(body);
+    if ((tags.length || mentions?.length) && !this.nativeActions)
+      throw new Error("Update the X connector to send native mentions.");
     const conversation = xMautrixConversationId(chat);
     const group = /^g[1-9]\d{0,19}$/.test(chat);
     const [left, right] = conversation.split(":");
@@ -624,6 +676,23 @@ export class XMautrixAdapter implements Adapter {
       throw new Error("Rebuild the X connector to send attachments, quoted replies or group requests.");
     this.sendCount++;
     try {
+      // The composer sends handles inline. If another client supplied user
+      // IDs, require each ID to resolve to a handle in this exact conversation.
+      if (mentions?.length) {
+        const handles = new Set(tags.map(tag => tag.handle));
+        let roster = this.conversations.get(chat);
+        for (const mention of mentions) {
+          if (handles.has(mention.replace(/^@/, "").toLowerCase())) continue;
+          const id = /^(?:x:user:)?(\d+)$/.exec(mention)?.[1];
+          if (id && handles.size) {
+            roster ??= await this.loadConversation(chat);
+            const matches = (p: Participant) => (p.rest_id || p.result?.rest_id) === id;
+            const name = members(roster).find(matches)?.result?.core?.screen_name;
+            if (name && !roster.group_removed_users?.some(matches) && handles.has(name.toLowerCase())) continue;
+          }
+          throw new Error("Choose the X member again and keep their @handle in the message.");
+        }
+      }
       // Validate the local inputs before accepting a request on the user's behalf.
       const upload = media && await stagedXMedia(media);
       const quote = reply && await this.quotes.prepare(this.options.accountId, this.userId, chat, reply, this.options.lookupQuote);
@@ -633,16 +702,17 @@ export class XMautrixAdapter implements Adapter {
       const messageId = randomUUID();
       // A separate method prevents an older bridge ignoring unknown JSON fields
       // and silently sending the caption as a standalone text message.
-      const rich = Boolean(upload || quote);
+      const rich = Boolean(upload || quote || tags.length);
       const result = await this.rpc.request<{ messageId: string; timestamp: string; sequenceId?: string }>(
         rich ? "sendRich" : "send", { conversation, text: body, messageId,
+          ...(tags.length && { mentions: tags.map(({ start, end }) => ({ start, end })) }),
           ...(upload && { media: upload }), ...(quote && { reply: quote }) });
       const timestamp = new Date(Number(result?.timestamp));
       if (!result?.messageId || (rich && result.messageId !== messageId) || !Number.isFinite(timestamp.getTime()) || timestamp.getTime() <= 0)
         throw new MautrixError("missing_receipt", "send", true);
       if (result.sequenceId) {
         this.quotes.observe(chat, result.messageId, result.sequenceId);
-        if (!group) this.onPeerReceipt?.({ chat, id: result.messageId, sequence: result.sequenceId });
+        this.onPeerReceipt?.({ chat, id: result.messageId, sequence: result.sequenceId });
       }
       if (request) {
         this.repliedAt.set(chat, timestamp.getTime());
@@ -650,6 +720,34 @@ export class XMautrixAdapter implements Adapter {
         if (saved) saved.inboxCategory = "general";
       }
       return { messageExternalId: "x:" + result.messageId, timestamp: timestamp.toISOString() };
+    } finally { this.sendCount--; this.scheduleHistory(); }
+  }
+  async editMessage(chat: string, key: string, text: string, context?: { expectedBody: string }) {
+    return this.mutate("edit", chat, key, context?.expectedBody, text);
+  }
+  async deleteMessage(chat: string, key: string, context?: { expectedBody: string }) {
+    return this.mutate("delete", chat, key, context?.expectedBody);
+  }
+  private async mutate(action: "edit" | "delete", chat: string, key: string, expected?: string, text?: string) {
+    const id = xQuoteId(key);
+    if (!this.nativeActions) throw new MessageMutationRejected("Update the X connector to edit or delete messages.");
+    if (this.stopped || this.state !== "ready") throw new MessageMutationRejected("X is reconnecting. Nothing was changed.");
+    if (!id || !isNativeXMutationKey(key) || typeof expected !== "string" ||
+        (!/^g[1-9]\d{0,19}$/.test(chat) && (!/^\d+-\d+$/.test(chat) || !chat.split("-").includes(this.userId))) ||
+        (action === "edit" && (!text?.trim() || text === expected || text.length > 10000))) {
+      throw new MessageMutationRejected("Select a verified outgoing X message and check your change.");
+    }
+    this.sendCount++;
+    try {
+      const sequence = this.quotes.sequence(chat, id) || (!this.options.rpcFactory
+        ? await savedXSequence(this.options.accountId, chat, key).catch(() => undefined) : undefined);
+      if (this.stopped || this.state !== "ready") throw new MessageMutationRejected("X is reconnecting. Nothing was changed.");
+      const confirmed = await changeXMessage(this.rpc, action, {
+        messageId: randomUUID(), conversation: xMautrixConversationId(chat), target: { id, sequence, expected },
+        ...(text && { text, mentions: xMentions(text).map(({ start, end }) => ({ start, end })) }),
+      });
+      this.quotes.observe(chat, id, confirmed);
+      this.onPeerReceipt?.({ chat, id, sequence: confirmed });
     } finally { this.sendCount--; this.scheduleHistory(); }
   }
   getStatus(): AdapterStatus {
@@ -664,5 +762,5 @@ export class XMautrixAdapter implements Adapter {
         blockedChats: [...this.jobs.values()].filter(j => (j.retryAt || 0) > Date.now()).length, retryAt: this.retryAt || undefined, retryReason: this.retryAt > Date.now() ? "rate_limited" : undefined,
         chats: [...this.jobs].map(([externalId, job]) => ({ externalId, phase: job.recent ? "recent" : "older", state: job.retryAt && job.retryAt > Date.now() ? "blocked" : "queued", retryAt: job.retryAt })) } };
   }
-  async stop() { this.stopped = true; this.state = "disconnected"; this.mediaQueue.clear(); this.mediaFailed.clear(); clearTimeout(this.timer); clearTimeout(this.recentTimer); clearInterval(this.inboxTimer); clearInterval(this.requestsTimer); clearTimeout(this.requestsWakeTimer); await this.rpc.stop(); }
+  async stop() { this.stopped = true; this.state = "disconnected"; this.mediaQueue.clear(); this.mediaFailed.clear(); this.pendingChanges.clear(); clearTimeout(this.timer); clearTimeout(this.recentTimer); clearInterval(this.inboxTimer); clearInterval(this.requestsTimer); clearTimeout(this.requestsWakeTimer); await this.rpc.stop(); }
 }

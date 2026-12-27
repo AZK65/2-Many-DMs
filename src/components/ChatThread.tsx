@@ -200,7 +200,10 @@ function MentionText({
   const content: React.ReactNode[] = [];
   let cursor = 0;
 
-  for (const match of text.matchAll(TAG_MENTION_RE)) {
+  const tokens = platform === "x"
+    ? xMentions(text).map(({ index, token }) => ({ index, 0: token }))
+    : text.matchAll(TAG_MENTION_RE);
+  for (const match of tokens) {
     const start = match.index ?? 0;
     const token = match[0];
     const previous = start > 0 ? text[start - 1] : "";
@@ -217,7 +220,7 @@ function MentionText({
       : isTelegramMention
         ? token
         : undefined;
-    const label = numericId
+    const label = isWhatsAppMention && numericId
       ? `@${mentionNames?.[numericId] || "WhatsApp member"}`
       : token;
 
@@ -336,6 +339,7 @@ import { KeywordAlertControl } from "./KeywordAlertControl";
 import { ChatSearch } from "./ChatSearch";
 import { WisprDictation } from "./WisprDictation";
 import { appendDictation } from "@/lib/wispr-bridge";
+import { xMentions } from "@/lib/x-mentions";
 import { xQuoteId } from "@/lib/x-quote";
 import { chatSyncIssue, chatHistoryView, sourceChatUrl, syncHealthView, type SyncStatus } from "@/lib/sync-health";
 import {
@@ -1349,9 +1353,15 @@ export function ChatThread({
   }, [conversation.id, focusMessageId, hasMore, loading, messages]);
 
   useEffect(() => {
-    if (!conversation.isGroup) return setGroupMembers([]);
-    fetch(`/api/conversations/${conversation.id}/members`)
-      .then((r) => r.json()).then(setGroupMembers).catch(() => setGroupMembers([]));
+    setGroupMembers([]);
+    setSelectedMentions([]);
+    if (!conversation.isGroup) return;
+    const controller = new AbortController();
+    fetch(`/api/conversations/${conversation.id}/members`, { signal: controller.signal })
+      .then(r => r.json()).then(rows => {
+        if (!controller.signal.aborted && Array.isArray(rows)) setGroupMembers(rows);
+      }).catch(() => {});
+    return () => controller.abort();
   }, [conversation.id, conversation.isGroup]);
 
   useEffect(() => setMemberProfile(null), [conversation.id]);
@@ -1490,10 +1500,12 @@ export function ChatThread({
 
   const mentionMatch = conversation.isGroup ? /(?:^|\s)@([^\s@]*)$/.exec(draft) : null;
   const mentionQuery = mentionMatch?.[1].toLowerCase() ?? "";
-  const mentionResults = mentionMatch ? groupMembers.filter((member) =>
-    member.name.toLowerCase().includes(mentionQuery) ||
-    member.handle.toLowerCase().replace(/^@/, "").includes(mentionQuery)
-  ).slice(0, 8) : [];
+  const mentionResults = mentionMatch ? groupMembers.filter(member => {
+    if (conversation.platform === "x" && (!/^@?[A-Za-z0-9_]{1,15}$/.test(member.handle) ||
+      (member.handle === member.name && /^(member|unknown)$/i.test(member.handle)))) return false;
+    return member.name.toLowerCase().includes(mentionQuery) ||
+      member.handle.toLowerCase().replace(/^@/, "").includes(mentionQuery);
+  }).slice(0, 8) : [];
   const mentionTargets = useMemo(
     () =>
       Object.fromEntries(
@@ -1509,7 +1521,7 @@ export function ChatThread({
 
   function pickMention(member: typeof groupMembers[number]) {
     const start = mentionMatch?.index ?? draft.length;
-    const prefix = draft.slice(0, start) + (mentionMatch?.[0].startsWith(" ") ? " " : "");
+    const prefix = draft.slice(0, start + (mentionMatch?.[0].indexOf("@") ?? 0));
     const external = member.externalKey?.replace(/^whatsapp:/, "") || "";
     const token = conversation.platform === "whatsapp"
       ? `@${external.replace(/@.*$/, "")}`
@@ -1523,7 +1535,8 @@ export function ChatThread({
     setAutoCorrectionNotice(null);
     setDraft(nextDraft);
     setComposerNotice("Mention added · keep typing or press Enter again to send");
-    if (conversation.platform === "whatsapp" && external)
+    if ((conversation.platform === "whatsapp" && external) ||
+        (conversation.platform === "x" && /^x:user:\d+$/.test(external)))
       setSelectedMentions((items) => items.includes(external) ? items : [...items, external]);
     requestAnimationFrame(() => textareaRef.current?.focus());
   }
@@ -2337,7 +2350,9 @@ export function ChatThread({
     backfillAbortRef.current = null;
     const file = attachment;
     const replyTarget = replyingTo;
-    const mentions = selectedMentions;
+    const mentions = conversation.platform === "x"
+      ? selectedMentions.filter(id => id.startsWith("x:user:"))
+      : selectedMentions;
     const previewUrl = attachmentUrl;
     const retryTarget = retryMessageId
       ? deliveryMessagesRef.current.find(
@@ -4148,7 +4163,7 @@ export function ChatThread({
           {mentionMatch && (
             <motion.div initial={{ opacity: 0, y: 8, scale: 0.98 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: 8, scale: 0.98 }} transition={{ duration: 0.2, ease: [0.32, 0.72, 0, 1] }} className="absolute bottom-full left-16 right-16 mb-2 max-h-64 overflow-y-auto rounded-xl border border-slate-200 bg-white p-1.5 shadow-xl dark:border-neutral-700 dark:bg-neutral-800">
               {mentionResults.length ? mentionResults.map((member, index) => (
-                <button key={member.id} onMouseEnter={() => setMentionIndex(index)} onMouseDown={(e) => { e.preventDefault(); pickMention(member); }} className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors duration-200 ${index === mentionIndex ? "bg-slate-100 dark:bg-neutral-700" : "hover:bg-slate-50 dark:hover:bg-neutral-700/60"}`}>
+                <button type="button" key={member.id} onMouseEnter={() => setMentionIndex(index)} onMouseDown={e => e.preventDefault()} onClick={() => pickMention(member)} className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent active:bg-accent/10 ${index === mentionIndex ? "bg-slate-100 dark:bg-neutral-700" : "hover:bg-slate-50 dark:hover:bg-neutral-700/60"}`}>
                   <Avatar name={member.name} platform={conversation.platform} size="xs" src={member.avatarUrl || undefined} />
                   <span className="min-w-0 flex-1"><span className="block truncate text-sm font-medium text-slate-800 dark:text-neutral-100">{member.name}</span><span className="block truncate text-xs text-slate-400">{member.handle}</span></span>
                 </button>
@@ -4309,7 +4324,13 @@ export function ChatThread({
               }
               draftRef.current = nextDraft;
               setDraft(nextDraft);
-              if (conversation.platform === "whatsapp") {
+              if (conversation.platform === "x" && selectedMentions.length) {
+                const handles = new Set(xMentions(nextDraft).map(tag => tag.handle));
+                setSelectedMentions(items => items.filter(id => {
+                  const member = groupMembers.find(m => m.externalKey === id);
+                  return member && handles.has(member.handle.replace(/^@/, "").toLowerCase());
+                }));
+              } else if (conversation.platform === "whatsapp") {
                 setSelectedMentions((items) =>
                   items.filter((external) =>
                     nextDraft.includes(`@${external.replace(/@.*$/, "")}`)
@@ -4348,7 +4369,7 @@ export function ChatThread({
               if (mentionMatch && mentionResults.length > 0) {
                 if (e.key === "ArrowDown") { e.preventDefault(); setMentionIndex((i) => (i + 1) % mentionResults.length); return; }
                 if (e.key === "ArrowUp") { e.preventDefault(); setMentionIndex((i) => (i - 1 + mentionResults.length) % mentionResults.length); return; }
-                if ((e.key === "Enter" || e.key === "Tab") && !e.shiftKey) { e.preventDefault(); pickMention(mentionResults[mentionIndex]); return; }
+                if ((e.key === "Enter" || e.key === "Tab") && !e.shiftKey) { e.preventDefault(); pickMention(mentionResults[mentionIndex] || mentionResults[0]); return; }
                 if (e.key === "Escape") { e.preventDefault(); setDraft(draft.replace(/@[^\s@]*$/, "")); return; }
               }
               if (slashOpen && slashResults.length > 0) {

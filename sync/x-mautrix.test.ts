@@ -1,10 +1,11 @@
+import { MessageMutationRejected } from "../src/lib/message-mutations";
 import { randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { XMautrixAdapter } from "./adapters/x-mautrix";
+import { XMautrixAdapter, type XChangeHandler } from "./adapters/x-mautrix";
 import { XHybridAdapter } from "./adapters/x-hybrid";
 import { MEDIA_DIR } from "./media";
 import type { lookupXQuote } from "./x-native-send";
@@ -78,7 +79,7 @@ test("a rejected PIN never starts inbox history or confirms a live connection", 
   assert.equal(adapter.getStatus().state, "disconnected");
 });
 
-async function fixture(t: any, custom?: (method: string, args: any) => Promise<any>, requests?: (args: any) => Promise<any>, browserFactory?: () => ReturnType<typeof fakeConnector>, lookupQuote?: typeof lookupXQuote, nativeSendVersion=1) {
+async function fixture(t: any, custom?: (method: string, args: any) => Promise<any>, requests?: (args: any) => Promise<any>, browserFactory?: () => ReturnType<typeof fakeConnector>, lookupQuote?: typeof lookupXQuote, nativeSendVersion=2, onChange?: XChangeHandler) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "mautrix-test-"));
   const checkpoint = path.join(directory, "checkpoint.json");
   const messages: InboundMessage[] = [];
@@ -86,14 +87,14 @@ async function fixture(t: any, custom?: (method: string, args: any) => Promise<a
   let emit!: (event: MautrixEvent) => Promise<void>;
   const rpc: MautrixRPC = { request: async <T>(method: string, args?: any) => {
     calls.push({ method, args });
-    if (method === "start") return { userId: "100", nativeSendVersion } as T;
+    if (method === "start") return { userId: "100", handle: "self", nativeSendVersion } as T;
     if (method === "requests") return requests ? requests(args) : { cursor: "", hasMore: false, count: 0, total: 0 } as T;
     if (method === "unlock") return { ready: true } as T;
     if (method === "inbox") return { maxSequence: "500", cursor: { pull_finished: true } } as T;
     if (custom) return custom(method, args);
     throw new Error(`Unexpected ${method}`);
   }, stop: async () => {} };
-  const adapter = new XMautrixAdapter({ accountId: "fixture", session: { authToken: "synthetic", ct0: "synthetic" }, checkpoint, lookupQuote, rpcFactory: event => { emit = event; return rpc; } });
+  const adapter = new XMautrixAdapter({ accountId: "fixture", session: { authToken: "synthetic", ct0: "synthetic" }, checkpoint, lookupQuote, onChange, rpcFactory: event => { emit = event; return rpc; } });
   const hybrid = new XHybridAdapter({ accountId: "fixture", primary: adapter,
     browserFactory: browserFactory || (() => assert.fail("unexpected browser fallback")) });
   t.after(async () => { await hybrid.stop(); fs.rmSync(directory, { recursive: true, force: true }); });
@@ -426,7 +427,7 @@ function freshPrimary(overrides: any = {}) {
   });
 }
 
-test("browser-only work returns to a fresh live connector after idle, preserving events and single ownership", async t => {
+test("a fallback browser returns to a fresh live connector after idle, preserving events and single ownership", async t => {
   t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
   const closed = deferred<void>(), closing = deferred<void>();
   const order: string[] = [];
@@ -441,7 +442,8 @@ test("browser-only work returns to a fresh live connector after idle, preserving
   adapter.onTyping = () => order.push("typing");
   adapter.onPeerReceipt = () => order.push("receipt");
   await adapter.start(async () => {});
-  await adapter.send("100-200", "Mention", undefined, ["200"]);
+  await adapter.useBrowser();
+  await adapter.send("100-200", "During fallback");
   t.mock.timers.tick(29_999);
   assert.equal(adapter.primaryRecoveryDue(), false);
   t.mock.timers.tick(1);
@@ -618,6 +620,133 @@ const quoteFixture: typeof lookupXQuote = async (account, chat, key) =>
         senderContact: { name: "Sam", externalKey: "x:user:300" } }
     : null;
 
+test("mentions use Unicode offsets, exclude URLs and addresses and validate group recipients", async t => {
+  const f = await fixture(t, async (method,args) => {
+    assert.equal(method,"sendRich");
+    return { messageId: args.messageId, timestamp: "1790000000000" };
+  });
+  await f.emit({ event: "conversation", conversation: { conversation_id: "g123",
+    group_members_results: [{ rest_id: "300", result: { core: { name: "Sample", screen_name: "alex" } } }] } });
+  await f.hybrid.send("g123", "😄 @Alex, @a a@b.com https://example.org/@bad @abcdefghijklmnop", undefined, ["x:user:300"]);
+  const actions = f.calls.filter(c => c.method === "sendRich");
+  assert.equal(actions.length, 1);
+  assert.deepEqual(actions[0].args.mentions, [{ start: 2, end: 7 }, { start: 9, end: 11 }]);
+  await assert.rejects(f.hybrid.send("g123", "@other", undefined, ["300"], undefined, pendingRequest), /@handle/);
+  assert.equal(f.calls.filter(c => c.method === "prepareRequest").length, 0);
+  assert.equal(f.hybrid.getStatus().detail, "X Chat · Mautrix connector");
+});
+
+test("X flags verified incoming group mentions of this account only", async t => {
+  const f = await fixture(t);
+  await f.emit({ event: "conversation", conversation: { conversation_id: "g123",
+    group_members_results: [{ rest_id: "200", result: { core: { name: "Sample", screen_name: "alex" } } }] } });
+  for (const [text, indices, expected] of [["😄 @SELF", [2, 7], true], ["😄 @self", [3, 8], false],
+      ["😄 @alex", [2, 7], false], ["x@self.example", [1, 6], false]] as const) {
+    await f.emit({ event: "message", nativeId: randomUUID(), message: { id: "300", conversation_id: "g123",
+      time: "1790000000000", message_data: { sender_id: "200", text, entities: { user_mentions: [{ indices }] } } } });
+    assert.equal(Boolean(f.messages.at(-1)?.mentionsMe), expected);
+  }
+});
+
+test("remote X changes match the exact account and original even if the edit arrives first", async t => {
+  const events: Parameters<XChangeHandler>[0][] = [];
+  const f = await fixture(t, undefined, undefined, undefined, undefined, 2, async change => {
+    events.push(change);
+    return change.key === "x:" + quotedId ? "changed" : "missing";
+  });
+  const edit = { event: "message_edit", conversationId: "100:200", actor: "200", text: "Latest",
+    sequence: "9007199254740993", timestamp: "1790000002000" };
+  await f.emit({ ...edit, actor: "500" });
+  await f.emit({ ...edit, conversationId: "200:300" });
+  await f.emit({ ...edit, sequence: 9001 });
+  assert.equal(events.length, 0);
+  await f.emit(edit);
+  await f.emit({ ...edit, timestamp: "1790000001000", text: "Older" });
+  await f.emit({ event: "message", nativeId: quotedId, message: { id: edit.sequence, conversation_id: edit.conversationId,
+    time: "1790000000000", message_data: { sender_id: "200", text: "Original" } } });
+  assert.equal(events.length, 2);
+  assert.deepEqual(events[1].edit, { direction: "in", actor: "200", text: "Latest" });
+  assert.equal(events[1].key, "x:" + quotedId);
+  await f.emit({ event: "message_delete", conversationId: "100:200", sequence: edit.sequence, timestamp: "1790000003000" });
+  assert.equal(events[2].edit, null);
+  assert.equal(events[2].key, events[1].key);
+  assert.equal(f.calls.some(c => ["send", "edit", "delete"].includes(c.method)), false);
+});
+
+test("edits and deletes stay on the primary and target the original sequence during history", async t => {
+  const history = deferred<any>();
+  const sequence = "9007199254740993";
+  const f = await fixture(t, async (method, args) => {
+    if (method === "history") return history.promise;
+    assert.ok(["edit", "delete"].includes(method));
+    return { action: method, messageId: args.messageId, conversation: args.conversation, targetId: args.target.id, sequence };
+  });
+  const pending = f.adapter.restoreNext();
+  await f.emit({ event: "message", nativeId: quotedId, message: { id: sequence, conversation_id: "100:200",
+    time: "1790000000000", message_data: { sender_id: "100", text: "Original" } } });
+  const key = "x:" + quotedId;
+  await f.hybrid.editMessage("100-200", key, "😄 @sam", { expectedBody: "Original" });
+  await f.hybrid.deleteMessage("100-200", key, { expectedBody: "😄 @sam" });
+  const changes = f.calls.filter(c => ["edit", "delete"].includes(c.method));
+  assert.deepEqual(changes.map(c => c.method), ["edit", "delete"]);
+  assert.deepEqual(changes[0].args.target, { id: quotedId, sequence, expected: "Original" });
+  assert.deepEqual(changes[0].args.mentions, [{ start: 2, end: 6 }]);
+  assert.equal(changes[1].args.target.expected, "😄 @sam");
+  assert.equal(changes[1].args.target.sequence, sequence);
+  assert.equal(changes[1].args.conversation, "100:200");
+  assert.equal(changes[1].args.text, undefined);
+  assert.equal(f.hybrid.getStatus().detail, "X Chat · Mautrix connector");
+  history.resolve({ hasMore: false, count: 0 });
+  await pending;
+});
+
+test("unknown targets and old bridges fail safely, without changing transports", async t => {
+  const old = await fixture(t, undefined, undefined, undefined, undefined, 1);
+  const key = "x:" + quotedId;
+  const context = { expectedBody: "Original" };
+  await assert.rejects(old.hybrid.send("100-200", "@alex"), /Update/);
+  await assert.rejects(old.hybrid.deleteMessage("100-200", key, context), MessageMutationRejected);
+  const f = await fixture(t, async () => { throw new MautrixError("unverified_target", "edit"); });
+  await assert.rejects(f.hybrid.editMessage("200-300", key, "Edited", context), MessageMutationRejected);
+  await assert.rejects(f.hybrid.deleteMessage("100-200", "x:preview:10", context), MessageMutationRejected);
+  await assert.rejects(f.hybrid.editMessage("100-200", key, "Edited", context), /verify the original/);
+  assert.deepEqual(f.calls.filter(c => ["edit", "delete"].includes(c.method)).map(c => c.method), ["edit"]);
+  assert.equal(f.hybrid.getStatus().state, "ready");
+});
+
+test("an unconfirmed change never falls through to a browser or replays", async t => {
+  const f = await fixture(t, async (method, args) => {
+    if (method === "delete") throw new MautrixError("timeout", method, true);
+    return { action: method, messageId: args.messageId, conversation: "g456", targetId: quotedId, sequence: "300" };
+  });
+  const key = "x:" + quotedId;
+  const ctx = { expectedBody: "Original" };
+  for (const task of [() => f.hybrid.editMessage("g123",key,"Updated",ctx), () => f.hybrid.deleteMessage("g123",key,ctx)])
+    await assert.rejects(task, error => error instanceof MautrixError && error.uncertain);
+  assert.deepEqual(f.calls.filter(c => ["edit", "delete"].includes(c.method)).map(c => c.method), ["edit", "delete"]);
+  assert.equal(f.hybrid.getStatus().detail, "X Chat · Mautrix connector");
+});
+
+test("a primary exit during an edit waits for the attempt and never repeats it", async t => {
+  const edit = deferred<void>();
+  const order: string[] = [];
+  let exit!: () => void;
+  const adapter = new XHybridAdapter({ accountId: "fixture", primaryFactory: onFailure => {
+    exit = onFailure;
+    return fakeConnector({ editMessage: () => edit.promise, stop: async () => { order.push("stopped"); } });
+  }, browserFactory: () => fakeConnector({ start: async () => { order.push("browser"); },
+    editMessage: async () => { order.push("browser edit"); } }) });
+  t.after(() => adapter.stop());
+  await adapter.start(async () => {});
+  const change = adapter.editMessage("100-200", "x:" + quotedId, "Edited", { expectedBody: "Original" });
+  exit();
+  assert.deepEqual(order, []);
+  edit.reject(new MautrixError("connection_closed", "edit", true));
+  await assert.rejects(change, /connection closed/);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(order, ["stopped", "browser"]);
+});
+
 test("native quote keeps UUID, exact decimal sequence and sender and resolves the incoming echo", async t => {
   const f = await fixture(t, async (method, args) => {
     assert.equal(method, "sendRich");
@@ -650,14 +779,15 @@ test("attachment-only send and quoted group request each use a single native dis
   fs.writeFileSync(media.path, Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64"), { flag: "wx" });
   t.after(() => fs.rmSync(media.path, { force: true }));
   await f.hybrid.send("100-200", "", media);
-  await f.hybrid.send("g123", "Caption", media, [], "x:" + quotedId, pendingRequest);
+  await f.hybrid.send("g123", "Caption @sam", media, [], "x:" + quotedId, pendingRequest);
   const actions = f.calls.filter(c => ["prepareRequest", "send", "sendRich"].includes(c.method));
   assert.deepEqual(actions.map(c => c.method), ["sendRich", "prepareRequest", "sendRich"]);
   assert.deepEqual(actions[1].args, { conversation: "g123" });
   assert.equal(actions[2].args.reply.sender, "300");
   assert.equal(actions[2].args.reply.name, "Sam");
   assert.deepEqual(actions[2].args.media, { type: "image", name: "sample.png", file });
-  assert.equal(actions[2].args.text, "Caption");
+  assert.equal(actions[2].args.text, "Caption @sam");
+  assert.deepEqual(actions[2].args.mentions, [{ start: 8, end: 12 }]);
   assert.equal(f.hybrid.getStatus().detail, "X Chat · Mautrix connector");
   history.resolve({ hasMore: false, count: 0 });
   await pending;
