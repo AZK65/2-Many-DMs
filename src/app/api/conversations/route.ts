@@ -1,3 +1,4 @@
+import { whatsappDisplay } from "@/lib/whatsapp-display";
 import { NextRequest, NextResponse } from "next/server";
 import { Prisma } from "@prisma/client";
 import { getCurrentUser } from "@/lib/currentUser";
@@ -152,6 +153,7 @@ export async function GET(req: NextRequest) {
     direct ? null : groupPreviewMap(),
   ]);
 
+  const display = await whatsappDisplay(conversations);
   const data: ConversationDTO[] = conversations.map((c) => {
     const last = latestByConversation.get(c.id);
     return {
@@ -201,8 +203,8 @@ export async function GET(req: NextRequest) {
         : null,
       contact: {
         id: c.contact.id,
-        name: c.contact.name,
-        handle: c.contact.handle,
+        name: display.get(c)?.name ?? c.contact.name,
+        handle: display.get(c)?.handle ?? c.contact.handle,
         company: c.contact.company,
         email: c.contact.email,
         phone: c.contact.phone,

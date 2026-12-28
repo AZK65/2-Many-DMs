@@ -1,5 +1,6 @@
 "use client";
 
+import { phoneScore } from "@/lib/phone-search";
 import { OverlayPortal } from "./OverlayPortal";
 
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -217,7 +218,7 @@ export function CommandPalette({
       .map(({ email, conversation }) => ({ kind: "email" as const, email, conversation }));
     const matchedConversationIds = new Set(emailResults.map((result) => result.conversation.id));
     const chatResults = conversations
-      .map((c) => ({ c, s: scoreConv(c, tokens) }))
+      .map((c) => ({ c, s: phoneScore(q, c.contact.phone, c.platform === "whatsapp" && !c.isGroup ? c.contact.handle : null) || scoreConv(c, tokens) }))
       .filter((x) => x.s >= 0)
       .sort((a, b) => b.s - a.s)
       .map((x) => x.c)
@@ -453,7 +454,9 @@ export function CommandPalette({
                           ? `${c.contact.name} · ${PLATFORMS[c.platform].label}`
                           : result.kind === "message"
                             ? `${result.message.matchSource === "image" ? "Image text · " : ""}${PLATFORMS[c.platform].label} · ${result.message.senderName || (result.message.direction === "out" ? "You" : c.contact.name)}: ${result.message.body || "Attachment"}`
-                            : c.lastMessage || c.contact.handle}
+                            : c.platform === "whatsapp" && !c.isGroup && c.contact.name !== c.contact.handle
+                              ? [c.contact.handle, c.lastMessage].filter(Boolean).join(" · ")
+                              : c.lastMessage || c.contact.handle}
                       </div>
                     </div>
                     <button
