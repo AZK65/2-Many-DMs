@@ -292,6 +292,37 @@ struct ConversationView: View {
     var body: some View {
         let items = projectMessages(store.messages, platform: chat.platform)
         VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Button { withAnimation(motion) { showingDetails.toggle() } } label: {
+                    HStack(spacing: 8) {
+                        Avatar(chat: chat, size: 28, showNetwork: false)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(chat.name).font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                            Text(chat.network + (chat.isGroup ? " · Group" : "")).font(.system(size: 10)).foregroundStyle(.secondary)
+                        }
+                        Image(systemName: "chevron.right").font(.system(size: 9)).foregroundStyle(.secondary)
+                            .rotationEffect(.degrees(showingDetails ? 90 : 0))
+                    }
+                }.buttonStyle(.plain).help("Conversation details (⌘I)")
+                    .accessibilityLabel("\(showingDetails ? "Hide" : "Show") details for \(chat.name)")
+                Spacer(minLength: 4)
+                Button("Search chat", systemImage: "magnifyingglass") { finding = true }
+                    .help("Search this conversation").disabled(store.demo)
+                    .popover(isPresented: $finding) { FindInChat(chat: chat).environmentObject(store) }
+                Button(chat.status == "done" ? "Reopen" : "Done", systemImage: chat.status == "done" ? "arrow.uturn.backward" : "checkmark.circle") {
+                    Task { await store.update(chat, body: ["status": chat.status == "done" ? "open" : "done"]) }
+                }.help(chat.status == "done" ? "Reopen conversation" : "Mark conversation done")
+                Button("History", systemImage: "clock.arrow.circlepath") { Task { await store.older() } }
+                    .help("Load earlier messages").disabled(!store.hasMore || store.loadingOlder)
+                Button("Details", systemImage: "sidebar.right") { withAnimation(motion) { showingDetails.toggle() } }.help("Conversation details (⌘I)")
+                Menu {
+                    Button(chat.todo == true ? "Remove from tasks" : "Add to tasks") {
+                        Task { await store.update(chat, body: ["todo": chat.todo != true]) }
+                    }
+                    Button("Open in browser") { store.openWorkspace() }
+                } label: { Image(systemName: "ellipsis.circle") }.help("Conversation actions")
+            }.labelStyle(.iconOnly).buttonStyle(.borderless).padding(.horizontal, 14).padding(.vertical, 10)
+            Divider()
             if let error = store.chatError {
                 HStack { Text(error); Button("Retry") { Task { await store.refreshMessages(chat.id) } } }.font(.caption).padding(12)
             }
@@ -365,39 +396,6 @@ struct ConversationView: View {
             Composer(chat: chat).padding(.horizontal, 16).padding(.top, 8).padding(.bottom, 12)
         }
         .background(Color(nsColor: .textBackgroundColor))
-        .toolbar {
-            ToolbarItem(placement: .principal) {
-                Button { withAnimation(motion) { showingDetails.toggle() } } label: {
-                    HStack(spacing: 8) {
-                        Avatar(chat: chat, size: 28, showNetwork: false)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(chat.name).font(.system(size: 13, weight: .semibold)).lineLimit(1)
-                            Text(chat.network + (chat.isGroup ? " · Group" : "")).font(.system(size: 10)).foregroundStyle(.secondary)
-                        }
-                        Image(systemName: "chevron.right").font(.system(size: 9)).foregroundStyle(.secondary)
-                            .rotationEffect(.degrees(showingDetails ? 90 : 0))
-                    }
-                }.buttonStyle(.plain).help("Conversation details (⌘I)")
-                    .accessibilityLabel("\(showingDetails ? "Hide" : "Show") details for \(chat.name)")
-            }
-            ToolbarItemGroup(placement: .primaryAction) {
-                Button("Search chat", systemImage: "magnifyingglass") { finding = true }
-                    .help("Search this conversation").disabled(store.demo)
-                    .popover(isPresented: $finding) { FindInChat(chat: chat).environmentObject(store) }
-                Button(chat.status == "done" ? "Reopen" : "Done", systemImage: chat.status == "done" ? "arrow.uturn.backward" : "checkmark.circle") {
-                    Task { await store.update(chat, body: ["status": chat.status == "done" ? "open" : "done"]) }
-                }.help(chat.status == "done" ? "Reopen conversation" : "Mark conversation done")
-                Button("History", systemImage: "clock.arrow.circlepath") { Task { await store.older() } }
-                    .help("Load earlier messages").disabled(!store.hasMore || store.loadingOlder)
-                Button("Details", systemImage: "sidebar.right") { withAnimation(motion) { showingDetails.toggle() } }.help("Conversation details (⌘I)")
-                Menu {
-                    Button(chat.todo == true ? "Remove from tasks" : "Add to tasks") {
-                        Task { await store.update(chat, body: ["todo": chat.todo != true]) }
-                    }
-                    Button("Open in browser") { store.openWorkspace() }
-                } label: { Image(systemName: "ellipsis.circle") }.help("Conversation actions")
-            }
-        }
     }
 }
 
