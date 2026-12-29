@@ -6,12 +6,12 @@ import AppKit
     @AppStorage("appearance") private var appearance = "system"
     var body: some Scene {
         WindowGroup(store.demo ? "2ManyDMs Preview" : "2ManyDMs") {
-            InboxView().environmentObject(store)
+            DesktopWorkspace().environmentObject(store)
                 .preferredColorScheme(appearance == "dark" ? .dark : appearance == "light" ? .light : nil)
         }
         .windowStyle(.titleBar)
         .windowToolbarStyle(.unifiedCompact)
-        .defaultSize(width: 1080, height: 720)
+        .defaultSize(width: 1200, height: 720)
         .commands {
             CommandGroup(replacing: .newItem) {}
             CommandGroup(replacing: .appSettings) {
@@ -23,7 +23,7 @@ import AppKit
             CommandMenu("Conversation") {
                 Button("Show or hide details") { NotificationCenter.default.post(name: .init("TwoManyDMs.details"), object: nil) }.keyboardShortcut("i", modifiers: .command)
                 Button("Refresh inbox") { Task { await store.refresh() } }.keyboardShortcut("r", modifiers: .command)
-                Button("Open in full workspace") { store.openWorkspace() }.keyboardShortcut("o", modifiers: [.command, .shift])
+                Button("Open in full workspace") { NotificationCenter.default.post(name: .init("TwoManyDMs.workspace"), object: nil) }.keyboardShortcut("o", modifiers: [.command, .shift])
             }
         }
     }

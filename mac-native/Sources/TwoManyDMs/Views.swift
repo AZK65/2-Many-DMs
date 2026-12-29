@@ -46,7 +46,7 @@ struct InboxView: View {
                             Divider()
                             Button("Connections", systemImage: "antenna.radiowaves.left.and.right") { showConnections = true }
                             Button("Settings…", systemImage: "gearshape") { showSettings = true }
-                            Button("Open full workspace", systemImage: "arrow.up.right.square") { store.openWorkspace() }
+                            Button("Open full workspace", systemImage: "square.grid.2x2") { NotificationCenter.default.post(name: .init("TwoManyDMs.workspace"), object: nil) }
                         } label: {
                             HStack(spacing: 4) {
                                 Image(systemName: filterCount == 0 ? "line.3.horizontal.decrease" : "line.3.horizontal.decrease.circle.fill")
