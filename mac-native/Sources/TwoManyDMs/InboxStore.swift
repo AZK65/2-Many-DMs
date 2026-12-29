@@ -66,9 +66,16 @@ import CryptoKit
     var currentSendError: String? { sendError ?? (selectedID.map { uncertainSends.contains($0) } == true ? "An earlier send needs review. Check this chat in the full workspace before sending again." : nil) }
     var selected: Conversation? { conversations.first { $0.id == selectedID } }
     var unreadCount: Int { conversations.filter { !$0.archived && !$0.hidden }.reduce(0) { $0 + $1.unread } }
+    private func matchesPhone(_ chat: Conversation, digits: String?) -> Bool {
+        guard let digits, !chat.isGroup else { return false }
+        if let saved = chat.contact.phone, phoneDigits(saved)?.contains(digits) == true { return true }
+        return chat.platform == "whatsapp" && phoneDigits(chat.contact.handle)?.contains(digits) == true
+    }
+
     private func rebuildVisible() {
+        let digits = phoneDigits(search)
         let next = sortedConversations(conversations.filter { filter.includes($0) && (platform == "all" || $0.platform == platform) &&
-            (search.isEmpty || "\($0.name) \($0.contact.handle) \($0.lastMessage ?? "")".localizedCaseInsensitiveContains(search)) })
+            (search.isEmpty || matchesPhone($0, digits: digits) || "\($0.name) \($0.contact.handle) \($0.lastMessage ?? "")".localizedCaseInsensitiveContains(search)) })
         if next != visible { visible = next }
     }
     var draft: String {

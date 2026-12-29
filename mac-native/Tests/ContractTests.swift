@@ -17,6 +17,9 @@ final class FixtureProtocol: URLProtocol {
 
 @main struct ContractTests {
     static func main() async throws {
+        precondition(phoneDigits("+1 (202) 555-0123") == "12025550123")
+        precondition(phoneDigits("555-0123") == "5550123")
+        precondition(phoneDigits("123456@lid") == nil && phoneDigits("Number unavailable") == nil)
         var count = 0
         func check(_ condition: @autoclosure () -> Bool, _ label: String) {
             guard condition() else { fatalError("FAIL: \(label)") }

@@ -77,9 +77,13 @@ struct ConversationDetails: View {
     private var info: some View {
         VStack(alignment: .leading, spacing: 16) {
             VStack(spacing: 0) {
-                contactRow("Handle", value: chat.contact.handle)
+                let hasNumber = chat.platform == "whatsapp" && !chat.isGroup && phoneDigits(chat.contact.handle) != nil
+                contactRow(hasNumber ? "Phone" : "Handle", value: chat.contact.handle)
                 if let email = chat.contact.email, !email.isEmpty { Divider(); contactRow("Email", value: email) }
-                if let phone = chat.contact.phone, !phone.isEmpty { Divider(); contactRow("Phone", value: phone) }
+                if let phone = chat.contact.phone, !phone.isEmpty,
+                   !hasNumber || phoneDigits(phone) != phoneDigits(chat.contact.handle) {
+                    Divider(); contactRow(hasNumber ? "Saved phone" : "Phone", value: phone)
+                }
                 if let company = chat.contact.company, !company.isEmpty { Divider(); contactRow("Company", value: company) }
             }.padding(12).background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 14))
             VStack(spacing: 12) {

@@ -1,5 +1,11 @@
 import Foundation
 
+func phoneDigits(_ input: String) -> String? {
+    guard input.allSatisfy({ $0.isNumber || "+ ().-".contains($0) }) else { return nil }
+    let digits = input.filter { $0.isNumber }
+    return digits.count >= 3 ? digits : nil
+}
+
 struct Contact: Codable, Equatable {
     var name: String
     var handle: String
