@@ -23,7 +23,7 @@ import AppKit
             CommandMenu("Conversation") {
                 Button("Show or hide details") { NotificationCenter.default.post(name: .init("TwoManyDMs.details"), object: nil) }.keyboardShortcut("i", modifiers: .command)
                 Button("Refresh inbox") { Task { await store.refresh() } }.keyboardShortcut("r", modifiers: .command)
-                Button("Open in full workspace") { NotificationCenter.default.post(name: .init("TwoManyDMs.workspace"), object: nil) }.keyboardShortcut("o", modifiers: [.command, .shift])
+                Button("Open in browser") { NotificationCenter.default.post(name: .init("TwoManyDMs.workspace"), object: nil) }.keyboardShortcut("o", modifiers: [.command, .shift])
             }
         }
     }

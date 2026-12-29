@@ -8,6 +8,10 @@ import CryptoKit
     @Published var selectedID: String?
     @Published var messages: [Message] = []
     @Published var presentedPhoto: Message?
+    struct Folder: Decodable, Identifiable { let id, name: String }
+    @Published var folders: [Folder] = []
+    @Published var folder = "" { didSet { rebuildVisible() } }
+    @Published var totals: [InboxFilter: Int] = [:]
     @Published var filter: InboxFilter = .all { didSet { rebuildVisible() } }
     @Published var platform = "all" { didSet { rebuildVisible() } }
     @Published var search = "" { didSet { rebuildVisible() } }
@@ -74,7 +78,11 @@ import CryptoKit
 
     private func rebuildVisible() {
         let digits = phoneDigits(search)
-        let next = sortedConversations(conversations.filter { filter.includes($0) && (platform == "all" || $0.platform == platform) &&
+        let scoped = conversations.filter { (platform == "all" || $0.platform == platform) && (folder.isEmpty || $0.folderIds?.contains(folder) == true) }
+        var counts: [InboxFilter: Int] = [:]
+        for kind in InboxFilter.allCases { counts[kind] = scoped.lazy.filter { kind.includes($0) }.count }
+        if totals != counts { totals = counts }
+        let next = sortedConversations(scoped.filter { filter.includes($0) &&
             (search.isEmpty || matchesPhone($0, digits: digits) || "\($0.name) \($0.contact.handle) \($0.lastMessage ?? "")".localizedCaseInsensitiveContains(search)) })
         if next != visible { visible = next }
     }
@@ -168,6 +176,10 @@ import CryptoKit
                     let next = try JSONDecoder().decode([Conversation].self, from: data)
                     if next != conversations { conversations = next }
                     needsFullSnapshot = false
+                    if let list: [Folder] = try? await service.get("api/folders"), service === api {
+                        folders = list
+                        if !folder.isEmpty && !list.contains(where: { $0.id == folder }) { folder = "" }
+                    }
                 }
                 else {
                     let updates = try JSONDecoder().decode([ConversationUpdate].self, from: data)
@@ -339,7 +351,7 @@ import CryptoKit
         chatCache = NativeChatCache()
         draftMentions = [:]
         attempts = [:]; uncertainSends = []; sendErrors = [:]; networks = []; searchHits = []; resyncing = []; resyncFeedback = [:]
-        search = ""; filter = .all; platform = "all"; chatError = nil; error = nil; online = false
+        search = ""; folder = ""; folders = []; filter = .all; platform = "all"; chatError = nil; error = nil; online = false
         focusedMessageID = nil; hasMore = false; loadingChat = false
         loadDrafts(); start()
     }

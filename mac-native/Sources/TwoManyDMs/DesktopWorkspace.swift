@@ -1,12 +1,11 @@
 import SwiftUI
-import WebKit
+import AppKit
 
-private enum Destination: String, CaseIterable {
-    case inbox = "Inbox", web = "Full workspace", board = "Board", todos = "Tasks", network = "Network", outreach = "Outreach", automations = "Automations"
+enum Destination: String, CaseIterable {
+    case inbox = "Inbox", board = "Board", todos = "Tasks", network = "Network", outreach = "Outreach", automations = "Automations"
     var symbol: String {
         switch self {
         case .inbox: "bubble.left.and.bubble.right.fill"
-        case .web: "square.grid.2x2.fill"
         case .board: "rectangle.split.3x1"
         case .todos: "checklist"
         case .network: "person.2"
@@ -16,7 +15,7 @@ private enum Destination: String, CaseIterable {
     }
     var path: String {
         switch self {
-        case .inbox, .web: ""
+        case .inbox: ""
         case .todos: "todos"
         default: rawValue.lowercased()
         }
@@ -27,7 +26,6 @@ struct DesktopWorkspace: View {
     @EnvironmentObject var store: InboxStore
     @StateObject private var service = DesktopService()
     @State private var selected = Destination.inbox
-    @State private var visited = false
     @State private var reload = 0
     @Namespace private var selection
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -62,19 +60,28 @@ struct DesktopWorkspace: View {
                             .help(service.status).accessibilityLabel(store.online ? service.status : "Inbox offline")
                     }.padding(.vertical, 14).frame(width: 58).background(.ultraThinMaterial)
                     Divider()
-                    ZStack {
-                        InboxView().opacity(selected == .inbox ? 1 : 0)
-                            .allowsHitTesting(selected == .inbox).accessibilityHidden(selected != .inbox)
-                        if visited {
-                            WorkspacePage(configured: service.configured, url: store.api.url(selected.path), active: selected != .inbox, reload: reload)
-                                .opacity(selected == .inbox ? 0 : 1).allowsHitTesting(selected != .inbox)
-                                .accessibilityHidden(selected == .inbox)
-                        }
+                    if selected == .inbox {
+                        InboxView()
+                    } else {
+                        WorkspaceSection(destination: selected, revision: reload) { id in
+                            store.search = ""
+                            store.searchHits = []
+                            store.folder = ""
+                            store.platform = "all"
+                            store.filter = store.conversations.first(where: { $0.id == id })?.inboxCategory == "spam" ? .requests : .all
+                            store.select(id)
+                            choose(.inbox)
+                        }.id(selected)
                     }
                 }
-                .onReceive(NotificationCenter.default.publisher(for: .init("TwoManyDMs.workspace"))) { _ in choose(.web) }
-                .onReceive(NotificationCenter.default.publisher(for: .init("TwoManyDMs.find"))) { _ in choose(.inbox) }
-                .onReceive(NotificationCenter.default.publisher(for: .init("TwoManyDMs.settings"))) { _ in choose(.inbox) }
+                .onAppear { store.start() }
+                .onReceive(NotificationCenter.default.publisher(for: .init("TwoManyDMs.tasks"))) { _ in choose(.todos) }
+                .onReceive(NotificationCenter.default.publisher(for: .init("TwoManyDMs.workspace"))) { _ in
+                    if selected == .inbox { store.openWorkspace() }
+                    else { NSWorkspace.shared.open(store.api.url(selected.path)) }
+                }
+                .onReceive(NotificationCenter.default.publisher(for: .init("TwoManyDMs.find"))) { _ in returnToInbox("find") }
+                .onReceive(NotificationCenter.default.publisher(for: .init("TwoManyDMs.settings"))) { _ in returnToInbox("settings") }
             } else {
                 VStack(spacing: 18) {
                     Image(systemName: "bubble.left.and.bubble.right.fill").font(.system(size: 38)).foregroundStyle(.tint)
@@ -88,97 +95,20 @@ struct DesktopWorkspace: View {
         }.frame(minWidth: store.demo ? 780 : 840, minHeight: 520)
         .task { await service.start(store) }
         .onChange(of: service.ready) { _, ready in
-            if ready && !service.configured && service.status == "Built-in service" { choose(.web) }
+            if ready && !service.configured && service.status == "Built-in service" { NSWorkspace.shared.open(store.api.url("welcome")) }
+        }
+    }
+
+    private func returnToInbox(_ action: String) {
+        guard selected != .inbox else { return }
+        choose(.inbox)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+            if selected == .inbox { NotificationCenter.default.post(name: .init("TwoManyDMs." + action), object: nil) }
         }
     }
 
     private func choose(_ item: Destination) {
-        if item != .inbox { visited = true }
+        store.flushDrafts()
         withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) { selected = item }
-    }
-}
-
-private struct WorkspacePage: NSViewRepresentable {
-    let configured: Bool
-    let url: URL
-    let active: Bool
-    let reload: Int
-    func makeCoordinator() -> Coordinator { Coordinator() }
-    func makeNSView(context: Context) -> WKWebView {
-        let config = WKWebViewConfiguration()
-        if configured {
-            config.userContentController.addUserScript(WKUserScript(
-                source: "localStorage.setItem('onboarded', '1')", injectionTime: .atDocumentStart, forMainFrameOnly: true))
-        }
-        let web = WKWebView(frame: .zero, configuration: config)
-        web.navigationDelegate = context.coordinator
-        web.uiDelegate = context.coordinator
-        web.allowsBackForwardNavigationGestures = true
-        return web
-    }
-    func updateNSView(_ web: WKWebView, context: Context) {
-        let c = context.coordinator
-        web.isHidden = !active
-        guard active else { return }
-        if c.requested != url || c.revision != reload {
-            c.requested = url
-            c.revision = reload
-            web.load(URLRequest(url: url))
-        }
-    }
-
-    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
-        var requested: URL?
-        var revision = 0
-        func webView(_ view: WKWebView, decidePolicyFor action: WKNavigationAction,
-                     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-            guard let target = action.request.url, let origin = requested else { decisionHandler(.cancel); return }
-            if target.scheme == "blob" && action.shouldPerformDownload {
-                decisionHandler(.download)
-                return
-            }
-            if target.scheme == origin.scheme && target.host == origin.host && target.port == origin.port {
-                if action.shouldPerformDownload { decisionHandler(.download) }
-                else if action.targetFrame == nil { view.load(action.request); decisionHandler(.cancel) }
-                else { decisionHandler(.allow) }
-            } else {
-                if ["https", "http", "mailto"].contains(target.scheme), action.navigationType == .linkActivated || action.targetFrame == nil {
-                    NSWorkspace.shared.open(target)
-                }
-                decisionHandler(.cancel)
-            }
-        }
-        func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters,
-                     initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping ([URL]?) -> Void) {
-            let panel = NSOpenPanel()
-            panel.allowsMultipleSelection = parameters.allowsMultipleSelection
-            panel.begin { result in completionHandler(result == .OK ? panel.urls : nil) }
-        }
-        func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
-                     initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
-            let alert = NSAlert()
-            alert.messageText = message
-            alert.addButton(withTitle: "OK")
-            alert.addButton(withTitle: "Cancel")
-            completionHandler(alert.runModal() == .alertFirstButtonReturn)
-        }
-        func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
-                     decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
-            let disposition = (response.response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Disposition")
-            decisionHandler(response.canShowMIMEType && disposition?.lowercased().hasPrefix("attachment") != true ? .allow : .download)
-        }
-        func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
-            download.delegate = self
-        }
-        func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
-            download.delegate = self
-        }
-        func download(_ download: WKDownload, decideDestinationUsing response: URLResponse,
-                      suggestedFilename: String, completionHandler: @escaping (URL?) -> Void) {
-            let panel = NSSavePanel()
-            panel.nameFieldStringValue = (suggestedFilename as NSString).lastPathComponent
-            panel.begin { answer in completionHandler(answer == .OK ? panel.url : nil) }
-        }
-        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { webView.reload() }
     }
 }

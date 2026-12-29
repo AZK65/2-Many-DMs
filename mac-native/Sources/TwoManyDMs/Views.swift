@@ -18,6 +18,8 @@ struct SidebarMaterial: NSViewRepresentable {
 struct InboxView: View {
     @EnvironmentObject var store: InboxStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var startChat = false
+    @State private var pinsExpanded = true
     @State private var showConnections = false
     @State private var showSettings = false
     @State private var showDetails = false
@@ -46,7 +48,7 @@ struct InboxView: View {
                             Divider()
                             Button("Connections", systemImage: "antenna.radiowaves.left.and.right") { showConnections = true }
                             Button("Settings…", systemImage: "gearshape") { showSettings = true }
-                            Button("Open full workspace", systemImage: "square.grid.2x2") { NotificationCenter.default.post(name: .init("TwoManyDMs.workspace"), object: nil) }
+                            Button("Open in browser", systemImage: "square.grid.2x2") { NotificationCenter.default.post(name: .init("TwoManyDMs.workspace"), object: nil) }
                         } label: {
                             HStack(spacing: 4) {
                                 Image(systemName: filterCount == 0 ? "line.3.horizontal.decrease" : "line.3.horizontal.decrease.circle.fill")
@@ -88,8 +90,31 @@ struct InboxView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in store.flushDrafts() }
     }
+    private func rows(_ items: [Conversation]) -> some View {
+        ForEach(items) { chat in
+            ConversationRow(chat: chat, selected: store.selectedID == chat.id, draft: store.drafts[chat.id])
+                .tag(chat.id).listRowSeparator(.hidden)
+                .listRowInsets(EdgeInsets(top: 0, leading: 4, bottom: 0, trailing: 4))
+                .contextMenu {
+                    Button(chat.pinned ? "Unpin" : "Pin conversation", systemImage: chat.pinned ? "pin.slash" : "pin") { Task { await store.update(chat, body: ["pinned": !chat.pinned]) } }
+                    Button(chat.status == "done" ? "Mark open" : "Mark done", systemImage: "checkmark.circle") { Task { await store.update(chat, body: ["status": chat.status == "done" ? "open" : "done"]) } }
+                }
+        }
+    }
+
     private var sidebar: some View {
         VStack(spacing: 0) {
+            HStack {
+                Text("Messages").font(.title2.bold())
+                Text((store.totals[.all, default: 0] + store.totals[.requests, default: 0]).formatted(.number.notation(.compactName))).foregroundStyle(.secondary)
+                Spacer()
+                Button { NotificationCenter.default.post(name: .init("TwoManyDMs.tasks"), object: nil) } label: {
+                    Label("Tasks", systemImage: "checklist")
+                }.buttonStyle(.borderless).disabled(store.demo)
+                Button { startChat = true } label: { Image(systemName: "square.and.pencil") }
+                    .help("New conversation").accessibilityLabel("New conversation").disabled(store.demo)
+                    .sheet(isPresented: $startChat) { StartChatPanel().environmentObject(store) }
+            }.padding(.horizontal, 14).padding(.top, 10)
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass").font(.system(size: 12)).foregroundStyle(.secondary)
                 TextField("Search", text: $store.search).textFieldStyle(.plain).focused($searchFocused)
@@ -100,6 +125,31 @@ struct InboxView: View {
                 }
             }.padding(.horizontal, 12).padding(.vertical, 8)
                 .background(.quaternary.opacity(0.4), in: Capsule()).padding(.horizontal, 12).padding(.top, 8).padding(.bottom, 8)
+            VStack(spacing: 10) {
+                HStack(spacing: 4) {
+                    ForEach([InboxFilter.all, .reply, .requests]) { kind in
+                        Button { store.filter = kind } label: {
+                            HStack(spacing: 3) {
+                                Text(kind.rawValue).fontWeight(.medium)
+                                Text(store.totals[kind, default: 0].formatted(.number.notation(.compactName))).foregroundStyle(.secondary)
+                            }.font(.caption).lineLimit(1).minimumScaleFactor(0.85).padding(.bottom, 7)
+                                .frame(maxWidth: .infinity)
+                                .overlay(alignment: .bottom) { if store.filter == kind { Capsule().fill(.mint).frame(height: 2) } }
+                                .contentShape(Rectangle())
+                        }.buttonStyle(.plain).accessibilityAddTraits(store.filter == kind ? .isSelected : [])
+                    }
+                }
+                HStack {
+                    Picker("Folder", selection: $store.folder) {
+                        Text("All folders").tag("")
+                        ForEach(store.folders) { Text($0.name).tag($0.id) }
+                    }.labelsHidden().accessibilityLabel("Filter by folder")
+                    Button { store.filter = store.filter == .unread ? .all : .unread } label: {
+                        Image(systemName: store.filter == .unread ? "envelope.fill" : "envelope")
+                    }.help("Unread only").accessibilityLabel("Unread only").foregroundStyle(store.filter == .unread ? Color.accentColor : .secondary)
+                }
+            }.padding(.horizontal, 12).padding(.bottom, 8)
+            Divider()
             if store.loading {
                 VStack(spacing: 24) {
                     ForEach(0..<6) { _ in
@@ -118,15 +168,15 @@ struct InboxView: View {
                             Text(store.search.isEmpty ? "New chats will appear here." : "Try a name or a phrase from a message.").font(.callout).foregroundStyle(.secondary)
                         }.padding(.vertical, 24).listRowSeparator(.hidden)
                     }
-                    ForEach(store.visible) { chat in
-                        ConversationRow(chat: chat, selected: store.selectedID == chat.id, draft: store.drafts[chat.id])
-                            .tag(chat.id).listRowSeparator(.hidden)
-                            .listRowInsets(EdgeInsets(top: 0, leading: 4, bottom: 0, trailing: 4))
-                            .contextMenu {
-                                Button(chat.pinned ? "Unpin" : "Pin conversation", systemImage: chat.pinned ? "pin.slash" : "pin") { Task { await store.update(chat, body: ["pinned": !chat.pinned]) } }
-                                Button(chat.status == "done" ? "Mark open" : "Mark done", systemImage: "checkmark.circle") { Task { await store.update(chat, body: ["status": chat.status == "done" ? "open" : "done"]) } }
-                            }
+                    let pinned = store.visible.filter(\.pinned)
+                    if !pinned.isEmpty {
+                        Section(isExpanded: $pinsExpanded) {
+                            rows(pinned)
+                        } header: {
+                            Label("Pinned · \(pinned.count)", systemImage: "pin")
+                        }
                     }
+                    rows(store.visible.filter { !$0.pinned })
                     if !store.searchHits.isEmpty {
                         Section("Messages") {
                             ForEach(store.searchHits) { hit in
@@ -159,8 +209,6 @@ struct ConversationRow: View {
     }
     var body: some View {
         HStack(spacing: 8) {
-            Circle().fill(chat.unread > 0 ? Color.accentColor : .clear).frame(width: 6, height: 6)
-                .accessibilityLabel(chat.unread > 0 ? "\(chat.unread) unread messages" : "Read")
             Avatar(chat: chat, size: 40)
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 4) {
@@ -169,8 +217,16 @@ struct ConversationRow: View {
                     if chat.pinned { Image(systemName: "pin.fill").font(.system(size: 9)).foregroundStyle(.secondary).accessibilityLabel("Pinned") }
                     Text(dateLabel).font(.system(size: 11)).foregroundStyle(.secondary).monospacedDigit()
                 }
-                Text((draft?.isEmpty == false ? "Draft: \(draft!)" : chat.lastMessage) ?? "No messages yet")
-                    .font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
+                HStack(spacing: 6) {
+                    Text((draft?.isEmpty == false ? "Draft: \(draft!)" : chat.lastMessage) ?? "No messages yet")
+                        .font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
+                    if chat.unread > 0 {
+                        Text(chat.unread.formatted(.number.notation(.compactName)))
+                            .font(.system(size: 11, weight: .bold)).monospacedDigit().foregroundStyle(.black)
+                            .padding(.horizontal, 6).frame(minWidth: 20, minHeight: 20).background(.mint, in: Capsule())
+                            .accessibilityLabel("\(chat.unread) unread messages")
+                    }
+                }
             }
         }.padding(.vertical, 12).padding(.trailing, 8)
             .contentShape(Rectangle()).accessibilityElement(children: .combine)
@@ -226,6 +282,7 @@ struct ConversationView: View {
     @EnvironmentObject var store: InboxStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let chat: Conversation
+    @State private var finding = false
     @Binding var showingDetails: Bool
     @State private var atBottom = true
     @State private var showNewMessages = false
@@ -323,9 +380,22 @@ struct ConversationView: View {
                 }.buttonStyle(.plain).help("Conversation details (⌘I)")
                     .accessibilityLabel("\(showingDetails ? "Hide" : "Show") details for \(chat.name)")
             }
-            ToolbarItem(placement: .primaryAction) {
-                Button { store.openWorkspace() } label: { Image(systemName: "arrow.up.right.square") }
-                    .help("Open full workspace").accessibilityLabel("Open full workspace")
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button("Search chat", systemImage: "magnifyingglass") { finding = true }
+                    .help("Search this conversation").disabled(store.demo)
+                    .popover(isPresented: $finding) { FindInChat(chat: chat).environmentObject(store) }
+                Button(chat.status == "done" ? "Reopen" : "Done", systemImage: chat.status == "done" ? "arrow.uturn.backward" : "checkmark.circle") {
+                    Task { await store.update(chat, body: ["status": chat.status == "done" ? "open" : "done"]) }
+                }.help(chat.status == "done" ? "Reopen conversation" : "Mark conversation done")
+                Button("History", systemImage: "clock.arrow.circlepath") { Task { await store.older() } }
+                    .help("Load earlier messages").disabled(!store.hasMore || store.loadingOlder)
+                Button("Details", systemImage: "sidebar.right") { withAnimation(motion) { showingDetails.toggle() } }.help("Conversation details (⌘I)")
+                Menu {
+                    Button(chat.todo == true ? "Remove from tasks" : "Add to tasks") {
+                        Task { await store.update(chat, body: ["todo": chat.todo != true]) }
+                    }
+                    Button("Open in browser") { store.openWorkspace() }
+                } label: { Image(systemName: "ellipsis.circle") }.help("Conversation actions")
             }
         }
     }

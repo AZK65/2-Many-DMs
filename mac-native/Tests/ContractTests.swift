@@ -168,6 +168,13 @@ final class FixtureProtocol: URLProtocol {
                 pinned: false, hidden: false, archived: false, inboxCategory: "general", status: "open", isGroup: false,
                 contact: Contact(name: "Synthetic contact", handle: "test"))
         }
+        var sample = bulk[0]
+        sample.lastDirection = "in"
+        check(InboxFilter.reply.includes(sample), "inbound chats appear in Reply")
+        sample.inboxCategory = "spam"
+        check(InboxFilter.requests.includes(sample) && !InboxFilter.reply.includes(sample), "requests are separate from Reply")
+        sample.inboxCategory = "general"; sample.platform = "telegram"; sample.isGroup = true; sample.contact.handle = "Channel"
+        check(!InboxFilter.reply.includes(sample), "broadcast channels do not need replies")
         let began = Date()
         let sorted = sortedConversations(bulk)
         check(sorted.first?.id == "bulk-4999" && sorted.last?.id == "bulk-0", "large inbox retains newest-first ordering")

@@ -9,7 +9,7 @@ open ".local/standalone/2ManyDMs.app"
 
 The build packages the committed web client, worker, Node, connector dependencies, X bridge and a new empty database. Build separately for each Mac architecture. This is a development build with a local signature. Distribution requires a separate signing, notarization and dependency licensing review.
 
-The SwiftUI rail switches between the native inbox and web pages inside WebKit. Shift-Command-O opens the full workspace. Command-F returns to native search. Use the browser for workflows requiring a browser extension, external authentication or unsupported embedded browser features. Optional integrations still need their provider credentials and any external tools they use.
+Inbox, Board, Tasks, Network, Outreach and Automations use SwiftUI. Command-F returns to inbox search. Shift-Command-O opens the corresponding page in the default browser. Use the browser for advanced actions such as editing campaign sequences, editing automation rules and managing connections. Optional integrations still need their provider credentials and any external tools they use.
 
 On first launch the app reuses an existing local inbox on port 3000 if present. It remembers that choice and waits for that service on later launches. This preserves accounts, sessions and history without migrating or duplicating them. The lightweight build from build.sh always uses an external service.
 

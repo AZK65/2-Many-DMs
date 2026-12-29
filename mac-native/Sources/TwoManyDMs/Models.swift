@@ -41,6 +41,10 @@ struct Conversation: Codable, Identifiable, Equatable {
     var lastDirection: String?
     var previewOnly: Bool?
     var translationEnabled: Bool?
+    var folderIds: [String]?
+    var todo: Bool?
+    var todoCompleted: Bool?
+    var todoNote: String?
     var translationLanguageName: String?
     var name: String { contact.name.isEmpty ? contact.handle : contact.name }
     var network: String { platform == "x" ? "X" : platform == "whatsapp" ? "WhatsApp" : platform.capitalized }
@@ -228,11 +232,13 @@ func projectMessages(_ raw: [Message], platform: String) -> [Message] {
 }
 
 enum InboxFilter: String, CaseIterable, Identifiable {
-    case all = "All", unread = "Unread", requests = "Requests"
+    case all = "All", reply = "Reply", unread = "Unread", requests = "Requests"
     var id: Self { self }
     func includes(_ conversation: Conversation) -> Bool {
         guard !conversation.hidden, !conversation.archived else { return false }
         switch self {
+        case .reply: return conversation.inboxCategory != "spam" && conversation.lastDirection == "in"
+            && !(conversation.platform == "telegram" && conversation.isGroup && conversation.contact.handle == "Channel")
         case .all: return conversation.inboxCategory != "spam"
         case .unread: return conversation.unread > 0 && conversation.inboxCategory != "spam"
         case .requests: return conversation.inboxCategory == "spam"
