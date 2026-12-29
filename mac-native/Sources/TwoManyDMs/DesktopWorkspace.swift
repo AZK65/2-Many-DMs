@@ -26,6 +26,7 @@ struct DesktopWorkspace: View {
     @EnvironmentObject var store: InboxStore
     @StateObject private var service = DesktopService()
     @State private var selected = Destination.inbox
+    @State private var connections = false
     @State private var reload = 0
     @Namespace private var selection
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -55,6 +56,9 @@ struct DesktopWorkspace: View {
                             Button { reload += 1 } label: { Image(systemName: "arrow.clockwise").frame(width: 38, height: 34) }
                                 .buttonStyle(.plain).help("Reload workspace").accessibilityLabel("Reload workspace")
                         }
+                        Button { connections = true } label: {
+                            Image(systemName: "antenna.radiowaves.left.and.right").frame(width: 38,height: 36)
+                        }.buttonStyle(.plain).help("Connections").accessibilityLabel("Connections")
                         Image(systemName: store.online ? "checkmark.circle" : "exclamationmark.circle")
                             .foregroundStyle(store.online ? Color.green : Color.orange)
                             .help(service.status).accessibilityLabel(store.online ? service.status : "Inbox offline")
@@ -76,10 +80,8 @@ struct DesktopWorkspace: View {
                 }
                 .onAppear { store.start() }
                 .onReceive(NotificationCenter.default.publisher(for: .init("TwoManyDMs.tasks"))) { _ in choose(.todos) }
-                .onReceive(NotificationCenter.default.publisher(for: .init("TwoManyDMs.workspace"))) { _ in
-                    if selected == .inbox { store.openWorkspace() }
-                    else { NSWorkspace.shared.open(store.api.url(selected.path)) }
-                }
+                .onReceive(NotificationCenter.default.publisher(for: .init("TwoManyDMs.connections"))) { _ in connections = true }
+                .sheet(isPresented: $connections) { ConnectionCenter().environmentObject(store) }
                 .onReceive(NotificationCenter.default.publisher(for: .init("TwoManyDMs.find"))) { _ in returnToInbox("find") }
                 .onReceive(NotificationCenter.default.publisher(for: .init("TwoManyDMs.settings"))) { _ in returnToInbox("settings") }
             } else {
@@ -95,7 +97,7 @@ struct DesktopWorkspace: View {
         }.frame(minWidth: store.demo ? 780 : 840, minHeight: 520)
         .task { await service.start(store) }
         .onChange(of: service.ready) { _, ready in
-            if ready && !service.configured && service.status == "Built-in service" { NSWorkspace.shared.open(store.api.url("welcome")) }
+            if ready && !service.configured && service.status == "Built-in service" { connections = true }
         }
     }
 

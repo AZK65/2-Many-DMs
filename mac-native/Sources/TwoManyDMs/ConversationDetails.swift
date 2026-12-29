@@ -36,7 +36,7 @@ struct ConversationDetails: View {
                             quickAction("Copy contact", icon: copied == "contact" ? "checkmark" : "doc.on.doc") {
                                 copy(([chat.name, chat.contact.handle] + [chat.contact.email, chat.contact.phone, chat.contact.company].compactMap { $0 }).joined(separator: "\n"), key: "contact")
                             }
-                            quickAction("Workspace", icon: "arrow.up.right.square") { store.openWorkspace() }
+                            quickAction("Tasks", icon: "checklist") { NotificationCenter.default.post(name: .init("TwoManyDMs.tasks"), object: nil) }
                         }.padding(.top, 8)
                     }.padding(.horizontal, 12)
                     HStack(spacing: 2) {
@@ -100,15 +100,7 @@ struct ConversationDetails: View {
                 .padding(12).background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 14))
             if updating { ProgressView("Saving…").controlSize(.small).font(.caption) }
             if let actionError { Text(actionError).font(.caption).foregroundStyle(.red) }
-            Button { store.openWorkspace() } label: {
-                HStack {
-                    Text("Automatically translate")
-                    Spacer()
-                    Text(chat.translationEnabled == true ? (chat.translationLanguageName ?? "On") : "Off").foregroundStyle(.secondary)
-                    Image(systemName: "arrow.up.right").font(.caption2).foregroundStyle(.secondary)
-                }.font(.callout).padding(12).background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 14))
-            }.buttonStyle(.plain).help("Change translation in the full workspace")
-            if chat.isGroup { Button("Manage group in workspace", systemImage: "person.2") { store.openWorkspace() }.buttonStyle(.borderless) }
+            NativeChatOptions(chat: chat)
             if let account = chat.account?.label, !account.isEmpty { Text("Connected through \(account)").font(.caption).foregroundStyle(.secondary) }
             if let pins = content?.pinned.filter({ $0.deletedAt == nil }), !pins.isEmpty {
                 Text("Pinned messages").font(.headline)
@@ -172,8 +164,7 @@ struct ConversationDetails: View {
             sharedState(empty: content?.files.isEmpty != false, title: "No saved files", icon: "doc")
             ForEach(content?.files ?? []) { item in
                 Button {
-                    if let url = store.api.localMediaURL(item.mediaUrl) { NSWorkspace.shared.open(url) }
-                    else { store.openWorkspace() }
+                    store.saveAttachment(item)
                 } label: {
                     HStack(spacing: 12) {
                         Image(systemName: item.mediaType == "audio" ? "waveform" : "doc.fill").font(.title2).foregroundStyle(.secondary)

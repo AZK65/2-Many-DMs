@@ -5,11 +5,6 @@ private struct WorkItem: Identifiable, Decodable {
     let note: String?
     let completed, priority: Bool
 }
-private struct Rule: Identifiable, Decodable {
-    let id, name, trigger: String
-    let enabled: Bool
-    let matchCount: Int?
-}
 private struct DirectoryPage: Decodable {
     struct Person: Identifiable, Decodable {
         struct Direct: Identifiable, Decodable { let id, platform: String }
@@ -19,11 +14,19 @@ private struct DirectoryPage: Decodable {
     }
     let people: [Person]
 }
-private struct CampaignPage: Decodable {
+struct CampaignPage: Decodable {
     struct Campaign: Decodable {
         struct Recipient: Decodable, Identifiable {
-            struct Person: Decodable { let name, company: String? }
-            struct Attempt: Decodable { let conversationId: String? }
+            struct Person: Decodable {
+                struct Site: Decodable { let url: String; let visits: Double? }
+                let name, company: String?
+                let emails, events: [String]?
+                let sites: [Site]?
+            }
+            struct Permission: Decodable { let source: String }
+            let permission: Permission?
+            let hold: String?
+            struct Attempt: Decodable { let id: String; let conversationId: String? }
             struct Sequence: Decodable { let status: String }
             let phone, stage: String
             let people: [Person]
@@ -33,8 +36,13 @@ private struct CampaignPage: Decodable {
             var label: String { people.compactMap { $0.name }.joined(separator: ", ") }
         }
         let name: String
+        let revision: Int
+        let draft: String
+        let followUps: [FollowStep]?
         let recipients: [Recipient]
     }
+    struct Sender: Identifiable, Decodable { let id: String; let label: String? }
+    let senders: [Sender]
     let campaign: Campaign?
 }
 
@@ -53,6 +61,10 @@ struct WorkspaceSection: View {
     @State private var campaign: CampaignPage.Campaign?
     @State private var rules: [Rule] = []
     @State private var proposedRule: Rule?
+    @State private var editing: Rule?
+    @State private var editingCampaign = false
+    @State private var senders: [CampaignPage.Sender] = []
+    @State private var activity = OutreachActivity()
     @State private var repliedOnly = false
 
     var body: some View {
@@ -63,9 +75,8 @@ struct WorkspaceSection: View {
                 if destination == .outreach { Toggle("Replies", isOn: $repliedOnly).toggleStyle(.button) }
                 TextField("Search " + destination.rawValue.lowercased(), text: $query)
                     .textFieldStyle(.roundedBorder).frame(maxWidth: 260)
-                Button("Open in browser", systemImage: "arrow.up.right.square") {
-                    NSWorkspace.shared.open(store.api.url(destination.path))
-                }.help("Open the full \(destination.rawValue) page")
+                if destination == .automations { Button("New automation",systemImage: "plus") { editing = Rule() } }
+                if destination == .outreach && campaign != nil { Button("Edit sequence",systemImage: "pencil") { editingCampaign = true } }
             }.padding(20)
             Divider()
             if let error {
@@ -82,7 +93,14 @@ struct WorkspaceSection: View {
                 case .inbox: EmptyView()
                 }
             }
-        }.task(id: revision) { await load() }
+        }
+        .sheet(item: $editing, onDismiss: { Task { await load() } }) { rule in
+            RuleEditor(draft: rule).environmentObject(store)
+        }
+        .sheet(isPresented: $editingCampaign, onDismiss: { Task { await load() } }) {
+            if let campaign { CampaignEditor(campaign: campaign, senders: senders).environmentObject(store) }
+        }
+        .task(id: revision) { await load() }
     }
 
     private func matches(_ text: String) -> Bool { query.isEmpty || text.localizedCaseInsensitiveContains(query) }
@@ -177,14 +195,17 @@ struct WorkspaceSection: View {
         if let campaign {
             List {
                 Section(campaign.name) {
-                    ForEach(campaign.recipients.filter { (!repliedOnly || $0.sequence?.status == "replied") && matches($0.label + " " + $0.phone) }) { item in
+                    ForEach(campaign.recipients.filter { (!repliedOnly || activity.replies[$0.attempt?.id ?? ""] != nil || $0.sequence?.status == "replied") && matches($0.label + " " + $0.phone) }) { item in
                         HStack {
                             VStack(alignment: .leading) {
                                 Text(item.label.isEmpty ? item.phone : item.label).font(.headline)
                                 Text(item.phone).foregroundStyle(.secondary).textSelection(.enabled)
                             }
                             Spacer()
-                            Text((item.sequence?.status ?? item.stage).capitalized)
+                            if let reply = activity.replies[item.attempt?.id ?? ""] {
+                                Text(reply.preview).lineLimit(2).foregroundStyle(.secondary)
+                                Text("Replied").foregroundStyle(.green)
+                            } else { Text((activity.receipts[item.attempt?.id ?? ""] ?? item.sequence?.status ?? item.stage).capitalized) }
                             if let id = item.attempt?.conversationId { Button("Open chat") { open(id) } }
                         }.padding(.vertical, 6)
                     }
@@ -201,6 +222,7 @@ struct WorkspaceSection: View {
                     Text(rule.trigger + " · \(rule.matchCount ?? 0) matches").foregroundStyle(.secondary)
                 }
                 Spacer()
+                Button("Edit") { editing = rule }
                 Button(rule.enabled ? "Pause" : "Enable") { proposedRule = rule }.disabled(saving)
             }.padding(.vertical, 8)
         }.alert("Change automation?", isPresented: Binding(get: { proposedRule != nil }, set: { if !$0 { proposedRule = nil } }), presenting: proposedRule) { rule in
@@ -245,6 +267,8 @@ struct WorkspaceSection: View {
             case .outreach:
                 let page: CampaignPage = try await store.api.get("api/outreach")
                 campaign = page.campaign
+                senders = page.senders
+                activity = try await store.api.get("api/outreach", query: [.init(name: "activity", value: "1")])
             case .board: await store.refresh()
             case .inbox: break
             }

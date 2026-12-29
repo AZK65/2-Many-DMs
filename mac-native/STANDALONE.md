@@ -9,7 +9,7 @@ open ".local/standalone/2ManyDMs.app"
 
 The build packages the committed web client, worker, Node, connector dependencies, X bridge and a new empty database. Build separately for each Mac architecture. This is a development build with a local signature. Distribution requires a separate signing, notarization and dependency licensing review.
 
-Inbox, Board, Tasks, Network, Outreach and Automations use SwiftUI. Command-F returns to inbox search. Shift-Command-O opens the corresponding page in the default browser. Use the browser for advanced actions such as editing campaign sequences, editing automation rules and managing connections. Optional integrations still need their provider credentials and any external tools they use.
+The inbox uses an AppKit conversation table and text composer alongside SwiftUI views. Command-F returns to inbox search. Shift-Command-O opens Connections. Edit WhatsApp outreach sequences, review individual recipients and manage automation rules in the app. Google sign-in uses a system authentication session. New X accounts require the pairing extension in a signed-in browser.
 
 On first launch the app reuses an existing local inbox on port 3000 if present. It remembers that choice and waits for that service on later launches. This preserves accounts, sessions and history without migrating or duplicating them. The lightweight build from build.sh always uses an external service.
 

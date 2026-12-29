@@ -67,7 +67,7 @@ import CryptoKit
         get { sendErrors[selectedID ?? ""] }
         set { sendErrors[selectedID ?? ""] = newValue }
     }
-    var currentSendError: String? { sendError ?? (selectedID.map { uncertainSends.contains($0) } == true ? "An earlier send needs review. Check this chat in the full workspace before sending again." : nil) }
+    var currentSendError: String? { sendError ?? (selectedID.map { uncertainSends.contains($0) } == true ? "An earlier send needs review. Check this chat in this chat before sending again." : nil) }
     var selected: Conversation? { conversations.first { $0.id == selectedID } }
     var unreadCount: Int { conversations.filter { !$0.archived && !$0.hidden }.reduce(0) { $0 + $1.unread } }
     private func matchesPhone(_ chat: Conversation, digits: String?) -> Bool {
@@ -109,7 +109,7 @@ import CryptoKit
             (normalized($0.contact.handle) == normalized(target) || $0.contact.externalKey == "\(chat.platform):\(target)")
         }) { select(known.id); return }
         guard !demo, ["telegram", "whatsapp"].contains(chat.platform), let account = chat.account?.id else {
-            chatError = "No saved chat for this person. Open the full workspace to find them."; return
+            chatError = "No saved chat for this person. Search your network to find them."; return
         }
         let service = api
         do {
@@ -240,7 +240,7 @@ import CryptoKit
             if let attempt = attempts[id], let receipt = messages.first(where: { $0.id == attempt.id }) {
                 if drafts[id] == attempt.body { drafts[id] = ""; draftMentions[id] = nil }
                 attempts[id] = nil; uncertainSends.remove(id)
-                sendErrors[id] = receipt.deliveryStatus == "unconfirmed" || receipt.deliveryStatus == "failed" ? "Delivery needs checking. Open the full workspace to review it." : nil
+                sendErrors[id] = receipt.deliveryStatus == "unconfirmed" || receipt.deliveryStatus == "failed" ? "Delivery needs checking. Check the delivery label in this chat." : nil
                 saveDrafts()
             }
             if markRead, let index = conversations.firstIndex(where: { $0.id == id }) { conversations[index].unread = 0 }
@@ -287,7 +287,7 @@ import CryptoKit
             if attachments[chat.id] == attachment { attachments[chat.id] = nil }
             if replies[chat.id]?.id == reply?.id { replies[chat.id] = nil }
             attempts[chat.id] = nil; uncertainSends.remove(chat.id); saveDrafts()
-            if message.deliveryStatus == "failed" || message.deliveryStatus == "unconfirmed" { sendErrors[chat.id] = message.deliveryError ?? "Delivery needs checking. Open the full workspace to review it." }
+            if message.deliveryStatus == "failed" || message.deliveryStatus == "unconfirmed" { sendErrors[chat.id] = message.deliveryError ?? "Delivery needs checking. Check the delivery label in this chat." }
             await refresh()
         } catch ClientError.response(let detail) {
             attempts[chat.id] = nil; saveDrafts()
@@ -296,7 +296,7 @@ import CryptoKit
             // The server may have accepted a send before a timeout. Do not allow
             // another click to silently send a duplicate with a different ID.
             uncertainSends.insert(chat.id)
-            sendErrors[chat.id] = "Delivery could not be confirmed. Your draft is saved. Check this conversation in the full workspace before sending again."
+            sendErrors[chat.id] = "Delivery could not be confirmed. Your draft is saved. Check this conversation in this chat before sending again."
             await refreshMessages(chat.id)
         }
     }
@@ -355,9 +355,23 @@ import CryptoKit
         focusedMessageID = nil; hasMore = false; loadingChat = false
         loadDrafts(); start()
     }
-    func openWorkspace() {
-        let query = selectedID.map { [URLQueryItem(name: "conversation", value: $0)] } ?? []
-        NSWorkspace.shared.open(api.url("", query: query))
+    func reloadFields() async {
+        needsFullSnapshot = true
+        etag = nil
+        await refresh()
+    }
+    func saveAttachment(_ message: Message) {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = ((message.mediaName ?? "Attachment") as NSString).lastPathComponent
+        panel.begin { result in
+            guard result == .OK, let url = panel.url else { return }
+            Task { @MainActor in
+                do {
+                    let data = try await self.api.mediaData(message)
+                    try data.write(to: url, options: .atomic)
+                } catch { self.chatError = error.localizedDescription }
+            }
+        }
     }
     func resync(_ network: NetworkStatus) async {
         guard let accountId = network.accountId, !resyncing.contains(accountId) else { return }

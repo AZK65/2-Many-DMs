@@ -20,7 +20,6 @@ struct InboxView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var startChat = false
     @State private var pinsExpanded = true
-    @State private var showConnections = false
     @State private var showSettings = false
     @State private var showDetails = false
     @State private var visibility: NavigationSplitViewVisibility = .all
@@ -46,9 +45,8 @@ struct InboxView: View {
                             }
                             if filterCount > 0 { Button("Clear filters") { store.filter = .all; store.platform = "all" } }
                             Divider()
-                            Button("Connections", systemImage: "antenna.radiowaves.left.and.right") { showConnections = true }
+                            Button("Connections", systemImage: "antenna.radiowaves.left.and.right") { NotificationCenter.default.post(name: .init("TwoManyDMs.connections"), object: nil) }
                             Button("Settings…", systemImage: "gearshape") { showSettings = true }
-                            Button("Open in browser", systemImage: "square.grid.2x2") { NotificationCenter.default.post(name: .init("TwoManyDMs.workspace"), object: nil) }
                         } label: {
                             HStack(spacing: 4) {
                                 Image(systemName: filterCount == 0 ? "line.3.horizontal.decrease" : "line.3.horizontal.decrease.circle.fill")
@@ -80,7 +78,6 @@ struct InboxView: View {
         }
         .sheet(item: $store.presentedPhoto) { PhotoLightbox(message: $0).environmentObject(store) }
         .sheet(isPresented: $showSettings) { NativeSettings().environmentObject(store) }
-        .popover(isPresented: $showConnections) { ConnectionsPopover().environmentObject(store) }
         .onAppear { store.start() }
         .onDisappear { store.flushDrafts() }
         .onReceive(NotificationCenter.default.publisher(for: .init("TwoManyDMs.find"))) { _ in visibility = .all; searchFocused = true }
@@ -160,6 +157,8 @@ struct InboxView: View {
                     }
                 }.padding(24).accessibilityLabel("Loading conversations")
                 Spacer()
+            } else if store.search.isEmpty && !store.visible.isEmpty {
+                InboxTable(expanded: $pinsExpanded)
             } else {
                 List(selection: Binding(get: { store.selectedID }, set: { store.select($0) })) {
                     if store.visible.isEmpty && store.searchHits.isEmpty {
@@ -319,7 +318,6 @@ struct ConversationView: View {
                     Button(chat.todo == true ? "Remove from tasks" : "Add to tasks") {
                         Task { await store.update(chat, body: ["todo": chat.todo != true]) }
                     }
-                    Button("Open in browser") { store.openWorkspace() }
                 } label: { Image(systemName: "ellipsis.circle") }.help("Conversation actions")
             }.labelStyle(.iconOnly).buttonStyle(.borderless).padding(.horizontal, 14).padding(.vertical, 10)
             Divider()
@@ -444,10 +442,8 @@ struct MessageBubble: View {
                             }.buttonStyle(.plain).accessibilityLabel("Open photo").help("Open photo")
                         } else if message.mediaType == "audio" {
                             VoiceNote(message: message)
-                        } else if let media = store.api.localMediaURL(message.mediaUrl) {
-                            Button { NSWorkspace.shared.open(media) } label: { Label(message.mediaName ?? "Open attachment", systemImage: "arrow.down.doc") }.buttonStyle(.plain).font(.callout)
-                        } else if message.mediaType != nil {
-                            Button { store.openWorkspace() } label: { Label("Download attachment in workspace", systemImage: "arrow.down.circle") }.buttonStyle(.plain).font(.callout)
+                        } else if message.mediaType != nil || message.mediaUrl != nil {
+                            Button { store.saveAttachment(message) } label: { Label(message.mediaName ?? "Save attachment", systemImage: "arrow.down.doc") }.buttonStyle(.plain).font(.callout)
                         }
                         if !message.body.isEmpty && !(message.mediaType == "audio" && ["🎙 Voice message", "🎵 Audio", "Voice message", "[Voice message]", "[Audio]"].contains(message.body)) {
                             NativeMessageText(message: message, platform: chat.platform)
@@ -468,7 +464,18 @@ struct MessageBubble: View {
                     if message.deletedAt == nil && !message.preview {
                         Button("Reply", systemImage: "arrowshape.turn.up.left") { if let id = store.selectedID { store.replies[id] = message } }
                     }
-                    Button("More actions in workspace", systemImage: "arrow.up.right.square") { store.openWorkspace() }
+                    if !store.demo && !message.preview && message.deletedAt == nil {
+                        Button(message.pinnedAt == nil ? "Pin message" : "Unpin message") { Task { await store.messageAction(chat, message, "pin") } }
+                        Menu("React") {
+                            ForEach(["👍","❤️","😂","🔥","🙏"],id: \.self) { emoji in
+                                Button(emoji) { Task { await store.messageAction(chat, message, "react", emoji) } }
+                            }
+                        }
+                        if message.outgoing && message.deliveryStatus != "failed" {
+                            Button("Edit message") { store.editMessage(chat,message) }
+                            Button("Delete message",role:.destructive) { store.editMessage(chat,message,delete:true) }
+                        }
+                    }
                 }
                 if message.deliveryStatus == "failed" { Text("Not delivered").font(.caption2).foregroundStyle(.red).padding(.horizontal, 8) }
                 else if message.deliveryStatus == "unconfirmed" { Text("Delivery unknown").font(.caption2).foregroundStyle(.orange).padding(.horizontal, 8) }
@@ -563,9 +570,9 @@ struct Composer: View {
         VStack(spacing: 8) {
             if mentionQuery != nil { mentionPicker }
             if let error = store.currentSendError {
-                HStack(alignment: .top, spacing: 8) { Image(systemName: "exclamationmark.circle"); Text(error).fixedSize(horizontal: false, vertical: true); Button("Review") { store.openWorkspace() } }.font(.caption).foregroundStyle(.secondary)
+                HStack(alignment: .top, spacing: 8) { Image(systemName: "exclamationmark.circle"); Text(error).fixedSize(horizontal: false, vertical: true); Button("Refresh delivery") { Task { await store.refreshMessages(chat.id) } } }.font(.caption).foregroundStyle(.secondary)
             }
-            if store.uncertainSends.contains(chat.id) { Button("I checked delivery in the workspace") { store.acknowledgeUncertainSend(chat.id) }.font(.caption).buttonStyle(.borderless) }
+            if store.uncertainSends.contains(chat.id) { Button("I checked delivery in this chat") { store.acknowledgeUncertainSend(chat.id) }.font(.caption).buttonStyle(.borderless) }
             if let reply = store.replies[chat.id] {
                 HStack { Text("Reply to \(reply.senderName ?? chat.name): \(reply.body)").font(.caption).lineLimit(1); Spacer(); Button { store.replies[chat.id] = nil } label: { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain).accessibilityLabel("Cancel reply") }.padding(.horizontal, 12)
             }
@@ -599,41 +606,6 @@ struct Composer: View {
     }
 }
 
-struct ConnectionsPopover: View {
-    @EnvironmentObject var store: InboxStore
-    var body: some View {
-        ScrollView { VStack(alignment: .leading, spacing: 16) {
-            Text("Connections").font(.headline)
-            Text("Using your existing local accounts.").font(.caption).foregroundStyle(.secondary)
-            ForEach(store.networks) { network in
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(alignment: .top, spacing: 10) {
-                        Circle().fill(network.state == "ready" ? Color.green : Color.orange).frame(width: 6, height: 6).padding(.top, 5)
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(network.name).font(.callout.weight(.medium))
-                            Text(network.state == "ready" ? "Connected" : network.state.capitalized).font(.caption).foregroundStyle(.secondary)
-                        }
-                        Spacer(minLength: 8)
-                        if let accountId = network.accountId {
-                            Button { Task { await store.resync(network) } } label: {
-                                Label(store.resyncing.contains(accountId) ? "Resyncing…" : "Resync", systemImage: "arrow.clockwise")
-                            }.buttonStyle(.borderless).font(.caption).disabled(store.resyncing.contains(accountId) || !store.online)
-                                .help("Refresh only \(network.name). Saved history is kept.").accessibilityLabel("Resync \(network.name)")
-                        }
-                    }
-                    if !network.detail.isEmpty { Text(network.detail).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
-                    if let accountId = network.accountId, let feedback = store.resyncFeedback[accountId] {
-                        Text(feedback).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-            }
-            if store.networks.isEmpty { Text("Start the local service to see your accounts.").font(.callout).foregroundStyle(.secondary) }
-            Divider()
-            Button("Manage connections in workspace") { store.openWorkspace() }
-        }.padding(24) }.frame(width: 340).frame(idealHeight: min(560, CGFloat(store.networks.count * 140 + 150)), maxHeight: 560)
-    }
-}
-
 struct NativeSettings: View {
     @EnvironmentObject var store: InboxStore
     @Environment(\.dismiss) var dismiss
@@ -661,7 +633,6 @@ struct NativeSettings: View {
                     Button("Connect") { do { try store.reconnect(address: address); dismiss() } catch { self.error = error.localizedDescription } }.disabled(store.demo || !store.sending.isEmpty)
                 }
             }.formStyle(.grouped)
-            Text("Native preview · Some tools, including account setup, translation controls, and advanced message actions, open in the full workspace.").font(.caption).foregroundStyle(.secondary)
         }.padding(24).frame(width: 480).onAppear { address = store.serviceAddress }
     }
 }
