@@ -28,6 +28,8 @@ function members(conversation?: Conversation): Participant[] {
 
 export type XChangeHandler = (change: XMessageChange) => Promise<"missing" | "ignored" | "changed">;
 
+export class XRequestNeedsComposer extends Error {}
+
 export class XMautrixAdapter implements Adapter {
   onTyping?: Adapter["onTyping"];
   onPeerReceipt?: Adapter["onPeerReceipt"];
@@ -651,7 +653,15 @@ export class XMautrixAdapter implements Adapter {
         .finally(() => this.preparingRequests.delete(chat));
       this.preparingRequests.set(chat, preparation);
     }
-    if (!await preparation) throw new Error("X could not confirm an encrypted chat for this request. Open the request in X. Nothing was sent.");
+    if (!await preparation) {
+      const saved = this.savedContacts.get(chat);
+      const reason = "X could not confirm an encrypted chat for this request. Open the request in X. Nothing was sent.";
+      // Only a matching, body-free preparation response for a known direct
+      // request can hand off. No dispatch RPC or upload has taken place.
+      if (saved?.inboxCategory === "spam" && !saved.isGroup && /^[1-9]\d*-[1-9]\d*$/.test(chat))
+        throw new XRequestNeedsComposer(reason);
+      throw new Error(reason);
+    }
   }
   async sendRequest(chat: string, body: string, media?: OutboundMedia, mentions?: string[], reply?: string) {
     return this.dispatch(chat, body, media, mentions, reply, true);

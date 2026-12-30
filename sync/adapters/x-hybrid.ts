@@ -1,7 +1,7 @@
 import type { Adapter, AdapterStatus, InboundMessage, InboundReaction, OutboundMedia, OutboundSendContext, SentMessage } from "./types";
 import { MessageMutationRejected } from "../../src/lib/message-mutations";
 import { XAdapter } from "./x";
-import { XMautrixAdapter, type XChangeHandler } from "./x-mautrix";
+import { XMautrixAdapter, XRequestNeedsComposer, type XChangeHandler } from "./x-mautrix";
 import { MautrixError } from "../x-mautrix-process";
 import { withXPinLock, type XPinMemory } from "../x-pin-memory";
 import type { XUnlockState } from "../../src/lib/x-unlock-state";
@@ -11,7 +11,7 @@ type Unlockable = Adapter & {
   sendRequest?: XMautrixAdapter["sendRequest"];
 };
 type BrowserReason = "primary exited" | "startup failed" | "uncertain delivery" |
-  "manual";
+  "request composer" | "manual";
 const BROWSER_IDLE_MS = 30_000;
 const STABLE_MS = 120_000;
 
@@ -171,9 +171,20 @@ export class XHybridAdapter implements Adapter {
     if (this.stopped) throw new Error("X is disconnected");
     if (this.active === this.primary && request) {
       if (!this.primary.sendRequest) throw new Error("Update the X connector to reply to message requests.");
-      // The same native connector owns validation, acceptance, upload and
-      // dispatch. Even a failed preparation must never replay in the browser.
-      return this.duringSend(() => this.primary.sendRequest!(chat, body, media, mentions, reply));
+      try {
+        return await this.duringSend(() => this.primary.sendRequest!(chat, body, media, mentions, reply));
+      } catch (error) {
+        // Never replay a send, flatten rich content or bypass a cooldown.
+        if (!(error instanceof XRequestNeedsComposer) || media || reply || mentions?.length ||
+            body.includes("@") || this.stopped || this.returning || this.switching || this.active !== this.primary)
+          throw error;
+        const sync = this.primary.getStatus().sync;
+        if (Math.max(sync?.retryAt || 0, sync?.requests?.retryAt || 0, this.retryAt) > Date.now()) throw error;
+        await this.useBrowser(chat, "request composer");
+        const browser = this.fallback;
+        if (!browser || this.active !== browser || browser.getStatus().state !== "ready") throw error;
+        return this.browserAction(() => this.duringSend(() => browser.send(chat, body, undefined, undefined, undefined, context)));
+      }
     }
     const send = () => this.duringSend(() => this.active.send(chat, body, media, mentions, reply, context));
     if (this.active === this.primary) return send();

@@ -861,6 +861,24 @@ test("invalid identity, cooldown or uncertain acceptance never dispatch a body",
   }
 });
 
+test("known direct request without a key uses the exact X composer once before any dispatch", async t => {
+  let sends = 0;
+  const f = await fixture(t, async method => {
+    assert.equal(method, "prepareRequest");
+    return { conversation: "100:200", ready: false };
+  }, undefined, () => fakeConnector({ send: async (...args: any[]) => {
+    sends++;
+    assert.deepEqual(args, ["100-200", "Hello", undefined, undefined, undefined, { inboxCategory: "spam" }]);
+    return { messageExternalId: "x:browser" };
+  } }));
+  await f.emit({ event: "message", nativeId: "request", message: { conversation_id: "100:200", trusted: false,
+    time: "1790000000000", message_data: { sender_id: "200", text: "Hi" } } });
+  await assert.rejects(sendRequest(f.hybrid, "Hi @someone"), /encrypted chat/);
+  assert.equal((await sendRequest(f.hybrid, "Hello")).messageExternalId, "x:browser");
+  assert.equal(sends, 1);
+  assert.equal(f.calls.some(c => c.method === "send"), false);
+});
+
 test("unverified and unsupported requests never dispatch on either transport", async t => {
   for (const legacy of [true, false]) {
     let sends = 0;
