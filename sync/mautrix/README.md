@@ -45,7 +45,12 @@ same account and cookies; it does not create another connected account.
 Remove that account from the file and reload to return to the browser.
 
 The connector supports encrypted text receiving/sending and encrypted attachment
-downloads. History has its own resumable cursor and bounded worker. Recent
+downloads. An unencrypted DM photo in Requests can include both a media hash
+and a legacy X photo link. The connector downloads it from X's DM media path
+without accepting the request or opening a browser. It refuses redirects and
+keeps attachments with key metadata on the encrypted download path.
+
+History has its own resumable cursor and bounded worker. Recent
 windows take priority, and neither sends nor live socket events wait for an
 older-history request. Opening a chat does not reset its deep-history cursor.
 Messages using an unsupported encryption format keep exact repair identities in
@@ -99,7 +104,7 @@ does not replay them. A locked browser may require its own Chat PIN.
 
 This beta does not yet provide complete feature parity: incoming reactions,
 multi-attachment messages beyond the first attachment,
-and legacy non-encrypted media need follow-up before a general release.
+and legacy non-encrypted media beyond DM photos need follow-up before a general release.
 Text sending/receiving during restoration and browser fallback have been tested.
 Keep the browser default when you need the features listed above. Older history
 is paced more slowly than recent messages. Rate limits increase the cooldown

@@ -82,6 +82,7 @@ export class XMautrixAdapter implements Adapter {
   private requestsTimer?: NodeJS.Timeout;
   private mediaQueue = new Map<string, () => Promise<void>>();
   private mediaActive = new Map<string, Promise<void>>();
+  private mediaSaved = new Map<string, string>();
   private mediaFailed = new Set<string>();
   private mediaRepair?: { key: string; download?: Promise<void> };
   private urgent = new Set<string>();
@@ -311,6 +312,11 @@ export class XMautrixAdapter implements Adapter {
     const handle = [saved?.handle, peer?.core?.screen_name, name].find(value => !isXPlaceholderIdentity(value)) || chat;
     const attachment = event.attachments?.[0] || m.message_data?.attachment;
     const info = attachment?.photo || attachment?.video || attachment?.animated_gif || attachment?.file || attachment?.media;
+    // Request polling replays the same events. Reuse only local files that
+    // still exist, never the remote URL or the credentials used to fetch it.
+    const key = chat + ":" + id;
+    const savedUrl = info && this.mediaSaved.get(key);
+    const cachedUrl = savedUrl && fs.existsSync(path.join(process.cwd(), "public", savedUrl)) ? savedUrl : null;
     const mediaType = attachment?.photo ? "image" : info?.audio_only ? "audio" : attachment?.video || attachment?.animated_gif ? "video" : "file";
     const message: InboundMessage = { platform: "x", chatExternalId: chat, messageExternalId: `x:${id}`,
       direction: m.message_data?.sender_id === this.userId ? "out" : "in", body: m.message_data?.text || "",
@@ -320,7 +326,7 @@ export class XMautrixAdapter implements Adapter {
         : m.trusted === undefined ? saved?.inboxCategory : m.trusted === false ? "spam" : "general", isGroup, sender,
       contact: { externalKey: `x:${chat}`, name, handle, ...(!isGroup ? { avatarUrl: xProfileAvatar(peer?.avatar?.image_url) } : {}) },
       ...(isGroup && xMentionsMe(m.message_data?.text || "", this.handle, m.message_data?.entities?.user_mentions) ? { mentionsMe: true } : {}),
-      ...(info ? { media: { type: mediaType, url: null, name: info.filename, isGif: Boolean(attachment?.animated_gif) } } : {}),
+      ...(info ? { media: { type: mediaType, url: cachedUrl, name: info.filename, isGif: Boolean(attachment?.animated_gif) } } : {}),
       ...(m.message_data?.reply_data?.id ? { replyToExternalKey: this.quotes.externalKey(chat, m.message_data.reply_data.id), replyPreview: m.message_data.reply_data.text } : {}),
     };
     await this.onMessage!(message);
@@ -348,16 +354,25 @@ export class XMautrixAdapter implements Adapter {
       this.save(); this.scheduleHistory();
     }
     // Attachments must never hold up live-text acknowledgement or a send.
-    const key = chat + ":" + id;
     const target = this.mediaRepair?.key === key ? this.mediaRepair : undefined;
-    if (!deleted && info?.media_hash_key && (target || (!this.mediaActive.has(key) && !this.mediaQueue.has(key) && this.mediaQueue.size < 100))) {
+    const keyVersion = m.conversation_key_version || m.message_data?.conversation_key_version;
+    // X can supply a legacy DM photo URL alongside a hash even when
+    // there is no encrypted XChat media object at that hash.
+    const photoUrl = attachment?.photo && typeof info.media_url_https === "string" && !keyVersion && !event.attachmentKeyInfo
+      ? info.media_url_https : undefined;
+    if (!deleted && (info?.media_hash_key || photoUrl) && (target || (!cachedUrl && !this.mediaActive.has(key) && !this.mediaQueue.has(key) && this.mediaQueue.size < 100))) {
       const download = async () => {
-        const result = await this.rpc.request<{ data: string; mime: string }>("media", { conversation: xMautrixConversationId(chat), mediaHash: info.media_hash_key, keyVersion: m.conversation_key_version || m.message_data?.conversation_key_version, attachmentKeyInfo: event.attachmentKeyInfo });
+        const result = await this.rpc.request<{ data: string; mime: string }>("media", {
+          conversation: xMautrixConversationId(chat),
+          ...(photoUrl ? { photoUrl } : { mediaHash: info.media_hash_key, keyVersion, attachmentKeyInfo: event.attachmentKeyInfo }),
+        });
         if (this.stopped) throw new Error("X is disconnected");
         const bytes = Buffer.from(result.data, "base64");
         if (!bytes.length || bytes.length > 25 * 1024 * 1024) throw new Error("Invalid attachment size");
         const url = saveMedia(`x_${this.options.accountId}_${id}`, extFromMime(result.mime), bytes);
         await this.onMessage!({ ...message, historical: true, media: { ...message.media!, url } });
+        if (this.mediaSaved.size >= 512) this.mediaSaved.delete(this.mediaSaved.keys().next().value!);
+        this.mediaSaved.set(key, url);
       };
       if (target) target.download ??= this.startMedia(key, download);
       else {
@@ -797,5 +812,5 @@ export class XMautrixAdapter implements Adapter {
         blockedChats: [...this.jobs.values()].filter(j => (j.retryAt || 0) > Date.now()).length, retryAt: this.retryAt || undefined, retryReason: this.retryAt > Date.now() ? "rate_limited" : undefined,
         chats: [...this.jobs].map(([externalId, job]) => ({ externalId, phase: job.recent ? "recent" : "older", state: job.retryAt && job.retryAt > Date.now() ? "blocked" : "queued", retryAt: job.retryAt })) } };
   }
-  async stop() { this.stopped = true; this.state = "disconnected"; this.mediaQueue.clear(); this.mediaFailed.clear(); this.pendingChanges.clear(); clearTimeout(this.timer); clearTimeout(this.recentTimer); clearInterval(this.inboxTimer); clearInterval(this.requestsTimer); clearTimeout(this.requestsWakeTimer); await this.rpc.stop(); }
+  async stop() { this.stopped = true; this.state = "disconnected"; this.mediaQueue.clear(); this.mediaSaved.clear(); this.mediaFailed.clear(); this.pendingChanges.clear(); clearTimeout(this.timer); clearTimeout(this.recentTimer); clearInterval(this.inboxTimer); clearInterval(this.requestsTimer); clearTimeout(this.requestsWakeTimer); await this.rpc.stop(); }
 }

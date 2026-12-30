@@ -44,6 +44,7 @@ type request struct {
 	Mentions          []mentionSpan             `json:"mentions"`
 	Media             *outgoingMedia            `json:"media"`
 	Reply             *outgoingReply            `json:"reply"`
+	PhotoURL          string                    `json:"photoUrl"`
 	MediaHash         string                    `json:"mediaHash"`
 	KeyVersion        string                    `json:"keyVersion"`
 	AttachmentKeyInfo *crypto.AttachmentKeyInfo `json:"attachmentKeyInfo"`
@@ -99,11 +100,15 @@ func matchesHistoryTarget(evt *payload.MessageEvent, target string) bool {
 	return evt.SequenceId != nil && *evt.SequenceId == target
 }
 
+const maxAttachmentSize = 25 << 20
+
+var errAttachmentTooLarge = errors.New("attachment too large")
+
 type boundedBuffer struct{ bytes.Buffer }
 
 func (b *boundedBuffer) Write(p []byte) (int, error) {
-	if b.Len()+len(p) > 25<<20 {
-		return 0, errors.New("attachment too large")
+	if b.Len()+len(p) > maxAttachmentSize {
+		return 0, errAttachmentTooLarge
 	}
 	return b.Buffer.Write(p)
 }
@@ -248,6 +253,16 @@ func errorCode(err error) string {
 		return "login_required"
 	case strings.Contains(s, "locked"), strings.Contains(s, "guesses"):
 		return "pin_locked"
+	case errors.Is(err, crypto.ErrKeyNotFound):
+		return "missing_conversation_key"
+	case errors.Is(err, errPhotoReference):
+		return "invalid_photo_reference"
+	case errors.Is(err, errPhotoData):
+		return "invalid_photo_data"
+	case errors.Is(err, errAttachmentTooLarge):
+		return "attachment_too_large"
+	case errors.Is(err, errPhotoDownload):
+		return "photo_download_failed"
 	}
 	return "connector_error"
 }
@@ -547,12 +562,16 @@ func (b *bridge) handle(r request) {
 		}
 		result, uncertain, err = dispatchMessage(ctx, b.client, r, "public/media")
 	case "media":
-		if !b.ready.Load() || r.Conversation == "" || r.MediaHash == "" || strings.ContainsAny(r.Conversation+r.MediaHash, "/?#") {
+		if !b.ready.Load() || r.Conversation == "" || (r.MediaHash == "" && r.PhotoURL == "") || strings.ContainsAny(r.Conversation+r.MediaHash, "/?#") {
 			b.fail(r.ID, "invalid_media", "media", false)
 			return
 		}
 		var content boundedBuffer
-		_, err = b.client.DownloadXChatMedia(ctx, r.Conversation, r.MediaHash, r.KeyVersion, r.AttachmentKeyInfo, &content)
+		if r.PhotoURL != "" {
+			err = downloadPhoto(ctx, b.client, r, &content)
+		} else {
+			_, err = b.client.DownloadXChatMedia(ctx, r.Conversation, r.MediaHash, r.KeyVersion, r.AttachmentKeyInfo, &content)
+		}
 		if err == nil {
 			result = map[string]any{"data": base64.StdEncoding.EncodeToString(content.Bytes()), "mime": http.DetectContentType(content.Bytes())}
 		}

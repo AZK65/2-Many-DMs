@@ -289,12 +289,59 @@ test("photo downloads do not delay live message storage or sends", async t => {
   media.reject(new Error("Synthetic missing file"));
 });
 
+test("X request photos use the DM link even with a hash, preserve the caption and reuse the local file", async t => {
+  const id = randomUUID();
+  const file = path.join(MEDIA_DIR, "x_fixture_" + id + ".jpg");
+  t.after(() => fs.rmSync(file, { force: true }));
+  const photoUrl = "https://ton.x.com/i/ton/data/dm/111/222/test.jpg";
+  const photo = { media_url_https: photoUrl, media_hash_key: "legacy", filename: "test.jpg" };
+  const event = { event: "message", nativeId: id, attachments: [{ photo }], message: {
+    id: "123456", conversation_id: "100:200", time: "1790000000000", trusted: false,
+    message_data: { sender_id: "200", text: "Caption" },
+  } };
+  const f = await fixture(t, async () => ({ data: "YWJj", mime: "image/jpeg" }));
+  await f.emit(event);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(f.calls.filter(c => c.method === "media").map(c => c.args), [{ conversation: "100:200", photoUrl }]);
+  assert.equal(f.messages[0].media?.url, null);
+  const url = "/media/" + path.basename(file);
+  assert.equal(f.messages.at(-1)?.media?.url, url);
+  await f.emit(event);
+  assert.equal(f.messages.at(-1)?.media?.url, url);
+  assert.equal(f.calls.filter(c => c.method === "media").length, 1);
+  assert.ok(f.messages.every(m => m.body === "Caption" && m.inboxCategory === "spam" && m.messageExternalId === "x:" + id));
+  assert.ok(!JSON.stringify(f.messages).includes(photoUrl));
+  fs.unlinkSync(file);
+  await f.emit({ ...event, attachments: [{ photo: { media_url_https: photoUrl } }] });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.calls.filter(c => c.method === "media").length, 2);
+  assert.ok(fs.existsSync(file));
+  assert.equal(f.calls.some(c => c.method.startsWith("send") || c.method === "prepareRequest"), false);
+});
+
+test("an X photo carrying key metadata can only use the encrypted downloader", async t => {
+  const f = await fixture(t, async () => { throw new Error("synthetic key unavailable"); });
+  const photo = { media_url_https: "https://ton.x.com/i/ton/data/dm/111/222/test.jpg", media_hash_key: "encrypted" };
+  for (const [i, field] of ["message", "data", "attachment"].entries()) {
+    await f.emit({ event: "message", nativeId: randomUUID(), attachmentKeyInfo: field === "attachment" ? { index: 1 } : undefined,
+      message: { id: String(800 + i), conversation_id: "100:200", time: "1790000000000",
+        conversation_key_version: field === "message" ? "2" : undefined,
+        message_data: { sender_id: "200", attachment: { photo }, conversation_key_version: field === "data" ? "3" : undefined } } });
+  }
+  await new Promise(resolve => setImmediate(resolve));
+  const calls = f.calls.filter(c => c.method === "media");
+  assert.equal(calls.length, 3);
+  assert.ok(calls.every(c => !c.args.photoUrl && c.args.mediaHash === "encrypted"));
+  assert.deepEqual(calls.map(c => c.args.keyVersion), ["2", "3", undefined]);
+  assert.deepEqual(calls[2].args.attachmentKeyInfo, { index: 1 });
+});
+
 test("manual X media repair joins a download, then targets one exact sequence after failure", async t => {
   const id = randomUUID();
   const file = path.join(MEDIA_DIR, "x_fixture_" + id + ".png");
   t.after(() => fs.rmSync(file, { force: true }));
   const photo = { event: "message", nativeId: id, historical: true, message: { id: "9007199254740995", conversation_id: "100:200",
-    time: "1790000000000", message_data: { sender_id: "200", attachment: { photo: { media_hash_key: "fixture" } } } } };
+    time: "1790000000000", message_data: { sender_id: "200", attachment: { photo: { media_hash_key: "fixture", media_url_https: "https://ton.x.com/i/ton/data/dm/111/222/test.png" } } } } };
   const first = deferred<any>();
   let downloads = 0;
   let replay!: () => Promise<void>;
@@ -305,6 +352,7 @@ test("manual X media repair joins a download, then targets one exact sequence af
       return { hasMore: true, cursor: "55" };
     }
     assert.equal(method, "media");
+    assert.deepEqual(args, { conversation: "100:200", photoUrl: "https://ton.x.com/i/ton/data/dm/111/222/test.png" });
     return ++downloads === 1 ? first.promise : { data: "YWJj", mime: "image/png" };
   });
   replay = () => f.emit(photo);
