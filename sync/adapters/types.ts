@@ -111,6 +111,8 @@ export interface OutboundMedia {
 }
 
 export interface OutboundSendContext {
+  // Worker-only evidence of an earlier, unresolved copy in this exact chat.
+  previousXAttemptAt?: number;
   // X separates accepted chats from message requests. Passing the CRM's known
   // category lets the browser open the correct native route immediately.
   inboxCategory?: "general" | "spam";

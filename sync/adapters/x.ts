@@ -2627,7 +2627,7 @@ export class XAdapter implements Adapter {
       try { await this.openGeneralConversation(sendPage, chatExternalId); }
       catch (error) { throw new Error(`finding composer failed: ${String(error).replace(/^Error: /, "")}`); }
       return await this.sendFromOpenConversation(
-        sendPage, chatExternalId, body, media, context?.inboxCategory === "spam"
+        sendPage, chatExternalId, body, media, context?.inboxCategory === "spam", !!context?.previousXAttemptAt
       );
     } finally {
       if (run === this.pageRun) this.busy = false;
@@ -2639,7 +2639,8 @@ export class XAdapter implements Adapter {
     chatExternalId: string,
     body: string,
     media?: OutboundMedia,
-    request = false
+    request = false,
+    checkPrevious = false
   ): Promise<SentMessage> {
     let stage = "finding composer";
     const startedAt = Date.now();
@@ -2651,7 +2652,13 @@ export class XAdapter implements Adapter {
       const focusLiveComposer = () => focusXComposer(page, chatExternalId);
 
       // Snapshot after acceptance, including attachment-only and emoji rows.
-      const beforeMessageIds = new Set((await evaluateXChat(page, readXMessageDom)).map(row => row.id));
+      const rows = await evaluateXChat(page, readXMessageDom);
+      if (checkPrevious) {
+        const normalize = (value: string) => value.trim().replace(/\s+/g, " ");
+        if (!rows.length || rows.some(row => row.direction === "out" && normalize(row.text) === normalize(body)))
+          throw new Error("Could not rule out a duplicate. Check this conversation in X.");
+      }
+      const beforeMessageIds = new Set(rows.map(row => row.id));
 
       // Attach a photo/video by driving the hidden file input, then wait for
       // the preview to attach before sending.

@@ -27,6 +27,7 @@ export class XHybridAdapter implements Adapter {
   private stopped = false;
   private callbacks?: Parameters<Adapter["start"]>;
   private sending = 0;
+  private pendingTexts = new Set<string>();
   private fallbackPending?: BrowserReason;
   private returning?: Promise<boolean>;
   private browserWork = 0;
@@ -166,8 +167,32 @@ export class XHybridAdapter implements Adapter {
   }
   async send(chat: string, body: string, media?: OutboundMedia, mentions?: string[], reply?: string, context?: OutboundSendContext): Promise<SentMessage> {
     if (this.returning) throw new Error("X is reconnecting");
+    const key = !media && !reply && body.trim() ? JSON.stringify([chat, body.trim()]) : undefined;
+    if (key && this.pendingTexts.has(key)) throw new Error("An identical X message is already in progress.");
+    if (key) this.pendingTexts.add(key);
+    try { return await this.dispatch(chat, body, media, mentions, reply, context); }
+    finally { if (key) this.pendingTexts.delete(key); }
+  }
+  private async dispatch(chat: string, body: string, media?: OutboundMedia, mentions?: string[], reply?: string, context?: OutboundSendContext): Promise<SentMessage> {
     if (this.switching && this.active === this.primary) await this.switching;
     const request = context?.inboxCategory === "spam";
+    if (context?.previousXAttemptAt) {
+      if (Date.now() - context.previousXAttemptAt < 120000) {
+        this.active.refreshRecent?.(chat, context);
+        throw new Error("Previous X delivery is unknown. Check X before retrying. This copy was blocked.");
+      }
+      // Only a new user submission reaches here. Never replay the original operation.
+      if (media || reply || mentions?.length || body.includes("@") || !/^[1-9]\d*-[1-9]\d*$/.test(chat))
+        throw new Error("Check the earlier message in X before sending this again.");
+      if (this.active === this.primary) {
+        const sync = this.primary.getStatus().sync;
+        if (Math.max(this.retryAt, sync?.retryAt || 0, sync?.requests?.retryAt || 0) > Date.now())
+          throw new Error("X is cooling down. Check the earlier message in X.");
+        await this.useBrowser(chat, "request composer");
+      }
+      if (this.active !== this.fallback || this.active.getStatus().state !== "ready")
+        throw new Error("Could not verify the previous delivery. Check X.");
+    }
     if (this.stopped) throw new Error("X is disconnected");
     if (this.active === this.primary && request) {
       if (!this.primary.sendRequest) throw new Error("Update the X connector to reply to message requests.");

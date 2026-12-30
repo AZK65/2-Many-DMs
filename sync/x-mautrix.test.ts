@@ -1181,3 +1181,24 @@ test("a successful concurrent request page cannot erase another page's cooldown"
   latest.resolve({ cursor: "older", hasMore: true, count: 10, total: 20 }); await foreground;
   assert.ok(f.adapter.getStatus().sync!.requests!.retryAt! > Date.now());
 });
+
+test("unresolved X copy blocks rapid submissions and checks the native thread on a later manual attempt", async t => {
+  let sends = 0;
+  const adapter = new XHybridAdapter({ accountId: "fixture", primary: fakeConnector({
+    send: async () => assert.fail("must not repeat on primary"),
+  }), browserFactory: () => fakeConnector({ send: async (...args: any[]) => {
+    assert.ok(args[5].previousXAttemptAt);
+    sends++;
+    return { messageExternalId: "x:confirmed" };
+  } }) });
+  t.after(() => adapter.stop());
+  await adapter.start(async () => {});
+  const submit = (age: number) => adapter.send("100-200", "Text", undefined, undefined, undefined,
+    { inboxCategory: "general", previousXAttemptAt: Date.now() - age });
+  await assert.rejects(submit(5000), /blocked/);
+  assert.equal(sends, 0);
+  const later = submit(180000);
+  await assert.rejects(submit(180000), /in progress/);
+  await later;
+  assert.equal(sends, 1);
+});

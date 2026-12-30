@@ -66,6 +66,7 @@ test("send survives the composer being removed on activation and clicks Send exa
     const adapter = Object.assign(Object.create(XAdapter.prototype), { assertNotCoolingDown() {}, nativeMessageTimes: new Map() }) as any;
     const text = "https://example.invalid/start\nPlease check this link.";
     const receipt = await adapter.sendFromOpenConversation(page, "111-222", text);
+    await assert.rejects(adapter.sendFromOpenConversation(page, "111-222", text, undefined, false, true), /duplicate/);
     assert.equal(receipt.messageExternalId, "x:11111111-1111-4111-8111-111111111111");
     assert.deepEqual(await page.evaluate(() => [Reflect.get(window, "sends"), Reflect.get(window, "sentText")]), [1, text]);
   } finally { await browser.close(); }

@@ -226,7 +226,22 @@ function trackedSend(
 ): Promise<SentMessage> {
   return sendOperations.run(pendingMessageId, sendAttempt, () => {
     const operation = connectorOperations
-      .send(adapter, () => adapter.send(chatExternalId, body, media, mentions, replyToExternalId, context))
+      .send(adapter, async () => {
+        let sendContext = context;
+        if (pendingMessageId && adapter instanceof XHybridAdapter && !media && !replyToExternalId && body.trim()) {
+          const current = await prisma.message.findUniqueOrThrow({
+            where: { id: pendingMessageId }, select: { conversationId: true },
+          });
+          const prior = await prisma.message.findFirst({
+            where: { conversationId: current.conversationId, id: { not: pendingMessageId }, direction: "out",
+              body, mediaType: null, replyToExternalKey: null, externalKey: null,
+              deliveryStatus: "unconfirmed", createdAt: { gte: new Date(Date.now() - 86400000) } },
+            orderBy: { createdAt: "desc" }, select: { createdAt: true },
+          });
+          if (prior) sendContext = { ...context, previousXAttemptAt: prior.createdAt.getTime() };
+        }
+        return adapter.send(chatExternalId, body, media, mentions, replyToExternalId, sendContext);
+      })
       .then(async (sent) => {
         if (pendingMessageId) {
           await markDeliverySent(
