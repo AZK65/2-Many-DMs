@@ -79,6 +79,33 @@ func alreadyTrusted(item response.XChatInboxItem, conversation string) bool {
 }
 
 // This RPC never takes a message body or dispatches a DM.
+// Select a transport before accepting a request or handing over any content.
+// A pending request may not expose keys until X opens its own composer.
+// A general chat may simply be cold after restart, so refresh it once.
+func canSendDirect(ctx context.Context, client requestAcceptor, keys *memoryKeys, conversation string, pending bool) (bool, error) {
+	left, right, _ := strings.Cut(conversation, ":")
+	if !directRequestID.MatchString(conversation) || left == right || !validChat(client.GetCurrentUserID(), conversation) {
+		return false, errors.New("invalid direct chat identity")
+	}
+	key, err := keys.GetLatestConversationKey(ctx, conversation)
+	if errors.Is(err, crypto.ErrKeyNotFound) && !pending {
+		if err = client.RefreshConversationKeys(ctx, conversation); err != nil {
+			return false, err
+		}
+		key, err = keys.GetLatestConversationKey(ctx, conversation)
+	}
+	if errors.Is(err, crypto.ErrKeyNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if key == nil || key.ConversationID != conversation || len(key.Key) != 32 || key.KeyVersion == "" {
+		return false, errors.New("invalid conversation key metadata")
+	}
+	return true, nil
+}
+
 func prepareRequest(ctx context.Context, client requestAcceptor, keys *memoryKeys, conversation string) (bool, error) {
 	left, right, _ := strings.Cut(conversation, ":")
 	self := client.GetCurrentUserID()

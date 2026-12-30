@@ -1202,3 +1202,72 @@ test("unresolved X copy blocks rapid submissions and checks the native thread on
   await later;
   assert.equal(sends, 1);
 });
+
+test("keyless plain replies choose X before accepting or dispatching on either inbox path", async t => {
+  for (const inboxCategory of ["spam", "general"] as const) {
+    let sends = 0;
+    const f = await fixture(t, async (method, args) => {
+      assert.equal(method, inboxCategory === "spam" ? "requestRoute" : "directRoute");
+      assert.deepEqual(args, { conversation: "100:200" });
+      return { conversation: "100:200", native: false };
+    }, undefined, () => fakeConnector({ send: async (...args: any[]) => {
+      sends++;
+      assert.deepEqual(args, ["100-200", "Email test@example.org", undefined, undefined, undefined, { inboxCategory }]);
+      return { messageExternalId: "x:receipt" };
+    } }), undefined, 3);
+    await f.emit({ event: "message", nativeId: "request", message: { conversation_id: "100:200", trusted: inboxCategory === "general",
+      time: "1790000000000", message_data: { sender_id: "200", text: "Hello" } } });
+    const receipt = await f.hybrid.send("100-200", "Email test@example.org", undefined, [], undefined, { inboxCategory });
+    assert.equal(receipt.messageExternalId, "x:receipt");
+    assert.equal(sends, 1);
+    assert.equal(f.calls.some(c => ["prepareRequest", "send", "sendRich"].includes(c.method)), false);
+  }
+});
+
+test("a route probe cannot switch on a timeout, malformed result, or another chat", async t => {
+  for (const result of [undefined, { conversation: "100:200" }, { conversation: "100:201", native: false }]) {
+    const f = await fixture(t, async method => {
+      assert.equal(method, "requestRoute");
+      if (!result) throw new MautrixError("timeout", method);
+      return result;
+    }, undefined, undefined, undefined, 3);
+    await f.emit({ event: "message", nativeId: "request", message: { conversation_id: "100:200", trusted: false,
+      time: "1790000000000", message_data: { sender_id: "200", text: "Hi" } } });
+    await assert.rejects(sendRequest(f.hybrid, "Only once"), /preparing message failed/);
+    assert.equal(f.calls.some(c => ["prepareRequest", "send", "sendRich"].includes(c.method)), false);
+  }
+});
+
+test("a keyed request stays native and a lost send receipt never changes transports", async t => {
+  const f = await fixture(t, async (method, args) => {
+    if (method === "requestRoute") return { conversation: args.conversation, native: true };
+    if (method === "prepareRequest") return { conversation: args.conversation, ready: true };
+    if (method === "send") throw new MautrixError("connector_error", method, true);
+    assert.fail(method);
+  }, undefined, undefined, undefined, 3);
+  await f.emit({ event: "message", nativeId: "request", message: { conversation_id: "100:200", trusted: false,
+    time: "1790000000000", message_data: { sender_id: "200", text: "Hi" } } });
+  await assert.rejects(sendRequest(f.hybrid, "Only once"), /waiting for X acceptance/);
+  assert.deepEqual(f.calls.slice(-3).map(c => c.method), ["requestRoute", "prepareRequest", "send"]);
+});
+
+test("a second request immediately after automatic recovery can open its own verified composer", async t => {
+  const order: string[] = [];
+  const primary = freshPrimary({
+    directRoute: async (chat: string) => { order.push("check " + chat); return "composer"; },
+    sendRequest: async () => assert.fail("unexpected acceptance"),
+    stop: async () => { order.push("primary stopped"); },
+  });
+  const adapter = new XHybridAdapter({ accountId: "fixture", primary: fakeConnector(), pinMemory: savedPin(),
+    primaryFactory: () => primary, browserFactory: () => fakeConnector({
+      start: async () => { order.push("browser started"); },
+      send: async (chat: string) => { order.push("send " + chat); return { messageExternalId: "x:receipt" }; },
+    }) });
+  t.after(() => adapter.stop());
+  await adapter.start(async () => {});
+  await adapter.useBrowser();
+  await adapter.send("100-200", "First");
+  assert.equal(await adapter.restorePrimary(true), true);
+  await adapter.send("100-300", "Second", undefined, [], undefined, { inboxCategory: "spam" });
+  assert.deepEqual(order, ["browser started", "send 100-200", "check 100-300", "primary stopped", "browser started", "send 100-300"]);
+});

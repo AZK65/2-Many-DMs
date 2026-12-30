@@ -374,7 +374,7 @@ func (b *bridge) handle(r request) {
 		profile, err = b.client.LoadMessagesPage(ctx)
 		if err == nil {
 			b.client.SetCurrentUserID(profile.ID)
-			result = map[string]any{"userId": profile.ID, "name": profile.Name, "handle": profile.ScreenName, "nativeSendVersion": 2}
+			result = map[string]any{"userId": profile.ID, "name": profile.Name, "handle": profile.ScreenName, "nativeSendVersion": 3}
 		}
 	case "unlock":
 		b.lifecycle.Lock()
@@ -417,6 +417,16 @@ func (b *bridge) handle(r request) {
 			return
 		}
 		result, err = b.requestInbox(ctx, r)
+	case "directRoute", "requestRoute":
+		if !b.ready.Load() || r.Text != "" || r.MessageID != "" || r.Media != nil || r.Reply != nil || r.Target != nil || len(r.Mentions) > 0 {
+			b.fail(r.ID, "not_ready", r.Method, false)
+			return
+		}
+		probeCtx, done := context.WithTimeout(ctx, 8*time.Second)
+		defer done()
+		var native bool
+		native, err = canSendDirect(probeCtx, b.client, b.keys, r.Conversation, r.Method == "requestRoute")
+		result = map[string]any{"conversation": r.Conversation, "native": native}
 	case "prepareRequest":
 		if !b.ready.Load() || r.Text != "" || r.MessageID != "" || r.Media != nil || r.Reply != nil || r.Target != nil || len(r.Mentions) > 0 {
 			b.fail(r.ID, "not_ready", r.Method, false)

@@ -40,6 +40,7 @@ export class XMautrixAdapter implements Adapter {
   private unlockState: XUnlockState = { state: "required", detail: "Enter your X Chat PIN to unlock messages.", updatedAt: Date.now() };
   private userId = "";
   private nativeSend = false;
+  private supportsDirectRoute = false;
   private nativeActions = false;
   private handle = "";
   private quotes = new XQuoteIndex();
@@ -134,6 +135,7 @@ export class XMautrixAdapter implements Adapter {
     const profile = await this.rpc.request<{ userId: string; handle?: string; nativeSendVersion?: number }>("start", { cookies });
     this.nativeSend = (profile.nativeSendVersion || 0) >= 1;
     this.nativeActions = (profile.nativeSendVersion || 0) >= 2;
+    this.supportsDirectRoute = (profile.nativeSendVersion || 0) >= 3;
     this.handle = profile.handle || "";
     if (!/^\d+$/.test(profile.userId)) throw new MautrixError("missing_account_identity", "start");
     this.userId = profile.userId;
@@ -634,6 +636,29 @@ export class XMautrixAdapter implements Adapter {
     const job = this.jobs.get(chat);
     if (job) { this.requestedHistory.add(chat); this.scheduleHistory(); }
     else if (!this.completed.has(chat)) { this.jobs.set(chat, { cursor: "", recent: true }); this.scheduleHistory(); }
+  }
+  // Only a saved, account-bound 1:1 chat may use the X composer. Returning
+  // undefined keeps older bridges, groups and unknown conversations on their
+  // normal path with the existing identity and request checks.
+  directRoute(chat: string, request: boolean): Promise<"native" | "composer"> | undefined {
+    const saved = this.savedContacts.get(chat);
+    if (!this.supportsDirectRoute || !saved || saved.isGroup || !/^[1-9]\d*-[1-9]\d*$/.test(chat)) return;
+    const [left, right] = chat.split("-");
+    if (left === right || (left !== this.userId && right !== this.userId)) return;
+    if (this.stopped || this.state !== "ready") throw new MautrixError("not_ready", "prepare");
+    const conversation = xMautrixConversationId(chat);
+    const pending = request || saved.inboxCategory === "spam";
+    if (pending && this.requestsError === "rate_limited" && this.requestsRetryAt > Date.now())
+      throw new MautrixError("rate_limited", "prepare");
+    return this.rpc.request<{ conversation: string; native: boolean }>(
+      pending ? "requestRoute" : "directRoute", { conversation }, 10_000
+    ).then(result => {
+      if (result?.conversation !== conversation || typeof result.native !== "boolean")
+        throw new MautrixError("invalid_route_confirmation", "prepare");
+      return result.native ? "native" : "composer";
+    }).catch(error => {
+      throw new Error("preparing message failed: " + (error instanceof MautrixError ? error.code : "route unavailable"));
+    });
   }
   private async acceptRequest(chat: string, conversation: string) {
     if (this.requestsError === "rate_limited" && this.requestsRetryAt > Date.now())

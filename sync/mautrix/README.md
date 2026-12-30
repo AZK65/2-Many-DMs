@@ -61,8 +61,16 @@ uploads it through XChat before sending. An upload failure stops the send.
 
 For direct and group requests, the connector verifies the account or group
 membership before accepting. Preparation contains no text, file or quote.
-An encrypted conversation must be available for the reply. If X cannot
-confirm it, use X to check the request. A reply can fail after acceptance.
+Rebuild the bridge to enable version 3 routing. For a saved direct chat,
+the worker checks whether Mautrix has a usable conversation key before
+handing over a plain text reply. For a pending request this check is local
+and does not accept it. For a cold general chat the bridge first requests
+the current key information from X. Keyed chats use the native sender.
+If no key is available, the saved X browser session handles the full
+operation in the exact conversation. Only an explicit reply can accept
+a request. A failed check or ambiguous send never triggers a replay.
+Group requests, mentions, attachments and quotes stay on their existing
+paths. A reply can still fail after acceptance.
 
 Manual attachment retries join an existing download or check one XChat
 history window for the exact message without moving the history cursor.
@@ -82,9 +90,8 @@ A change arriving before its original can wait in a bounded in-memory queue.
 Unknown message identities stay unresolved. Native sequence IDs are indexed
 per connected account and chat so future updates can match after restarts.
 
-On accounts using Mautrix, these actions never start the browser. An old
-bridge requires a rebuild. The saved browser is a backup when the primary
-connector cannot start or goes down. The worker returns to Mautrix when
+Edits and deletions never start the browser. The saved browser also backs
+up the primary connector if it cannot start or goes down. The worker returns to Mautrix when
 recovery is possible with automatic unlock enabled.
 Only one connector runs at a time. A quote cannot be sent as plain text
 during a switch. The CRM leaves unconfirmed sends for delivery review and

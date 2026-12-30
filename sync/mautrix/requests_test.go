@@ -15,6 +15,7 @@ import (
 
 type acceptFixture struct {
 	accepted, refreshed string
+	refreshFailure      error
 	failure             error
 	evidence            *response.GetInboxPageConversationDataResponse
 }
@@ -29,7 +30,7 @@ func (f *acceptFixture) AcceptConversation(_ context.Context, id string) error {
 }
 func (f *acceptFixture) RefreshConversationKeys(_ context.Context, id string) error {
 	f.refreshed = id
-	return nil
+	return f.refreshFailure
 }
 
 func TestPrepareRequestRejectsOtherAccountsAndUnverifiedGroupsBeforeAccept(t *testing.T) {
@@ -101,5 +102,33 @@ func TestRequestEventsPreserveIdentityAndDeduplicateLatest(t *testing.T) {
 	}
 	if _, err = requestEvents(requestItem{Conversation: "1:2", Latest: "invalid"}); err == nil {
 		t.Fatal("corrupt message accepted")
+	}
+}
+
+func TestDirectRouteIsReadOnlyAndAccountScoped(t *testing.T) {
+	ctx, keys := t.Context(), newKeys()
+	f := &acceptFixture{}
+	for _, id := range []string{"", "200:300", "100:100", "100:20/0", "g100", "100-200"} {
+		if ok, err := canSendDirect(ctx, f, keys, id, false); ok || err == nil {
+			t.Fatal("invalid chat passed")
+		}
+	}
+	if ok, err := canSendDirect(ctx, f, keys, "100:200", true); ok || err != nil || f.refreshed != "" || f.accepted != "" {
+		t.Fatal("request must leave acceptance to X", err)
+	}
+	if ok, err := canSendDirect(ctx, f, keys, "100:200", false); ok || err != nil || f.refreshed != "100:200" || f.accepted != "" {
+		t.Fatal("general chat must check for a cold key", err)
+	}
+	f.refreshFailure = context.DeadlineExceeded
+	if ok, err := canSendDirect(ctx, f, keys, "100:200", false); ok || !errors.Is(err, f.refreshFailure) {
+		t.Fatal("refresh failures must not select a transport")
+	}
+	if err := keys.PutConversationKey(ctx, &crypto.ConversationKey{ConversationID: "100:200", KeyVersion: "1", Key: make([]byte, 32)}); err != nil {
+		t.Fatal(err)
+	}
+	for _, pending := range []bool{true, false} {
+		if ok, err := canSendDirect(ctx, f, keys, "100:200", pending); !ok || err != nil || f.accepted != "" {
+			t.Fatal("keyed chats must remain native", err)
+		}
 	}
 }

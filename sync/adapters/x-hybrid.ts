@@ -1,4 +1,5 @@
 import type { Adapter, AdapterStatus, InboundMessage, InboundReaction, OutboundMedia, OutboundSendContext, SentMessage } from "./types";
+import { xMentions } from "../../src/lib/x-mentions";
 import { MessageMutationRejected } from "../../src/lib/message-mutations";
 import { XAdapter } from "./x";
 import { XMautrixAdapter, XRequestNeedsComposer, type XChangeHandler } from "./x-mautrix";
@@ -9,6 +10,7 @@ import type { XUnlockState } from "../../src/lib/x-unlock-state";
 type Unlockable = Adapter & {
   unlockChat(pin: string): Promise<XUnlockState>;
   sendRequest?: XMautrixAdapter["sendRequest"];
+  directRoute?: XMautrixAdapter["directRoute"];
 };
 type BrowserReason = "primary exited" | "startup failed" | "uncertain delivery" |
   "request composer" | "manual";
@@ -173,42 +175,53 @@ export class XHybridAdapter implements Adapter {
     try { return await this.dispatch(chat, body, media, mentions, reply, context); }
     finally { if (key) this.pendingTexts.delete(key); }
   }
+  private async sendThroughComposer(chat: string, body: string, context?: OutboundSendContext) {
+    if (this.stopped || this.returning) throw new Error("X is reconnecting");
+    if (this.active === this.primary) {
+      const sync = this.primary.getStatus().sync;
+      if (Math.max(this.retryAt, sync?.retryAt || 0, sync?.requests?.retryAt || 0) > Date.now())
+        throw new Error("X is cooling down. Nothing was sent.");
+      await this.useBrowser(chat, "request composer");
+    }
+    const browser = this.fallback;
+    if (!browser || this.active !== browser || browser.getStatus().state !== "ready")
+      throw new Error("X could not open the composer. Check the X connection. Nothing was sent.");
+    return this.browserAction(() => this.duringSend(() => browser.send(chat, body, undefined, undefined, undefined, context)));
+  }
   private async dispatch(chat: string, body: string, media?: OutboundMedia, mentions?: string[], reply?: string, context?: OutboundSendContext): Promise<SentMessage> {
     if (this.switching && this.active === this.primary) await this.switching;
     const request = context?.inboxCategory === "spam";
+    const plainDirect = !media && !reply && !mentions?.length && body.trim().length > 0 &&
+      /^[1-9]\d*-[1-9]\d*$/.test(chat) && !xMentions(body).length;
     if (context?.previousXAttemptAt) {
       if (Date.now() - context.previousXAttemptAt < 120000) {
         this.active.refreshRecent?.(chat, context);
         throw new Error("Previous X delivery is unknown. Check X before retrying. This copy was blocked.");
       }
-      // Only a new user submission reaches here. Never replay the original operation.
-      if (media || reply || mentions?.length || body.includes("@") || !/^[1-9]\d*-[1-9]\d*$/.test(chat))
-        throw new Error("Check the earlier message in X before sending this again.");
-      if (this.active === this.primary) {
-        const sync = this.primary.getStatus().sync;
-        if (Math.max(this.retryAt, sync?.retryAt || 0, sync?.requests?.retryAt || 0) > Date.now())
-          throw new Error("X is cooling down. Check the earlier message in X.");
-        await this.useBrowser(chat, "request composer");
-      }
-      if (this.active !== this.fallback || this.active.getStatus().state !== "ready")
-        throw new Error("Could not verify the previous delivery. Check X.");
+      if (!plainDirect) throw new Error("Check the earlier message in X before sending this again.");
+      return this.sendThroughComposer(chat, body, context);
     }
     if (this.stopped) throw new Error("X is disconnected");
+    if (this.active === this.primary && plainDirect) {
+      // Decide before either transport receives a draft. A failed probe,
+      // mismatched response or uncertain receipt is never a fallback signal.
+      const primary = this.primary;
+      const probe = primary.directRoute?.(chat, request);
+      if (probe) {
+        const route = await this.duringSend(() => probe);
+        if (this.stopped || this.returning || this.primary !== primary) throw new Error("X is reconnecting");
+        if (route === "composer") return this.sendThroughComposer(chat, body, context);
+        if (this.switching || this.active !== primary) throw new Error("X is reconnecting");
+      }
+    }
     if (this.active === this.primary && request) {
       if (!this.primary.sendRequest) throw new Error("Update the X connector to reply to message requests.");
       try {
         return await this.duringSend(() => this.primary.sendRequest!(chat, body, media, mentions, reply));
       } catch (error) {
-        // Never replay a send, flatten rich content or bypass a cooldown.
-        if (!(error instanceof XRequestNeedsComposer) || media || reply || mentions?.length ||
-            body.includes("@") || this.stopped || this.returning || this.switching || this.active !== this.primary)
-          throw error;
-        const sync = this.primary.getStatus().sync;
-        if (Math.max(sync?.retryAt || 0, sync?.requests?.retryAt || 0, this.retryAt) > Date.now()) throw error;
-        await this.useBrowser(chat, "request composer");
-        const browser = this.fallback;
-        if (!browser || this.active !== browser || browser.getStatus().state !== "ready") throw error;
-        return this.browserAction(() => this.duringSend(() => browser.send(chat, body, undefined, undefined, undefined, context)));
+        // Older bridges can report the missing key only after preparation.
+        if (!(error instanceof XRequestNeedsComposer) || !plainDirect || this.active !== this.primary) throw error;
+        return this.sendThroughComposer(chat, body, context);
       }
     }
     const send = () => this.duringSend(() => this.active.send(chat, body, media, mentions, reply, context));
